@@ -8,7 +8,7 @@
 > The writable source of truth for `nouva-agent` lives in the Nouva Cloud monorepo.
 > GitHub Releases and published images still ship from this repository.
 
-A containerized edge agent that runs on your infrastructure to execute deployment and service management tasks on behalf of [Nouva Cloud](https://nouvacloud.com). It communicates with the Nouva control plane to lease work, process it locally via Docker, and report results back.
+A containerized edge agent that runs on your infrastructure to execute deployment and service management tasks on behalf of [Nouva Cloud](https://nouva.sh). It communicates with the Nouva control plane to lease work, process it locally via Docker, and report results back.
 
 Production container images are published only from a published GitHub Release in this repository.
 Merges to `main` and plain tag pushes do not publish `ghcr.io/nouvalabs/nouva-agent`. See
@@ -45,7 +45,7 @@ bun run build:agent-image
 docker run -d \
   --name nouva-agent \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  -e NOUVA_API_URL=https://api.nouvacloud.com \
+  -e NOUVA_API_URL=https://api.nouva.sh \
   -e NOUVA_SERVER_ID=your-server-id \
   -e NOUVA_REGISTRATION_TOKEN=your-token \
   nouva-agent:dev

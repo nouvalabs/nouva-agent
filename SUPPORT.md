@@ -6,7 +6,7 @@ maintains publicly.
 Use:
 
 - GitHub issues for bugs and feature requests
-- `security@nouvacloud.com` for private security reports
+- `contact@nouva.sh` for private security reports
 - Nouva product support channels for hosted control-plane incidents
 
 Community support is best-effort. Nouva-maintained releases and compatibility notes are the source

@@ -1,6 +1,6 @@
 # Security Policy
 
-Report vulnerabilities privately to `security@nouvacloud.com`.
+Report vulnerabilities privately to `contact@nouva.sh`.
 
 Please do not open public GitHub issues for security-sensitive findings. Include:
 
