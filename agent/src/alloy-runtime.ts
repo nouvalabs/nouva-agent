@@ -980,8 +980,9 @@ ${dockerRules.join("\n")}
     replacement  = ${noneValue}
   }
 
-  // Route files are named by service id and the renderer names the load balancer svc-<serviceId>,
-  // so Traefik's own service label carries the id the dashboard queries by.
+  // Route files are named by service id and the renderer names a deployed service's load balancer
+  // svc-<serviceId>, so Traefik's own service label carries the id the dashboard queries by. The
+  // placeholder page is named placeholder-<serviceId> and is left out: it is not the customer's app.
   rule {
     source_labels = ["service"]
     target_label  = "ingress_service_id"

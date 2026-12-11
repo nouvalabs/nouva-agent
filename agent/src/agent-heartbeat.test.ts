@@ -2,6 +2,7 @@ import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createAdoptedTraefikConfig } from "./adopted-traefik-config.js";
 import { type AgentHeartbeatDependencies, sendAgentHeartbeat } from "./agent-heartbeat.js";
 import type { DockerContainerInspection, DockerContainerSpec } from "./docker-api.js";
 import { type AgentRuntimeConfig, getAgentRuntimeConfig } from "./protocol.js";
@@ -70,6 +71,7 @@ async function heartbeatFixture() {
           serverId: "server-1",
           image: TRAEFIK_IMAGE,
           trustedForwardedPeers: config.trustedForwardedPeers,
+          proxyReadTimeoutSeconds: config.proxyReadTimeoutSeconds,
         },
         {
           paths,
@@ -312,6 +314,100 @@ describe("agent heartbeat trust propagation", () => {
     expect(fixture.liveHash()).toBe(fixture.hashFor(newPeers));
     expect(await readFile(fixture.paths.staticConfigPath, "utf8")).toContain("192.0.2.20/32");
     expect(await readFile(fixture.paths.staticConfigPath, "utf8")).not.toContain("192.0.2.10/32");
+  });
+
+  test("applies a changed proxy read timeout to live Traefik in the same heartbeat", async () => {
+    const fixture = await heartbeatFixture();
+    const current = { ...fixture.initialConfig, trustedForwardedPeers: newPeers };
+    await fixture.reconcile(current);
+    fixture.respondWith({ ...current, proxyReadTimeoutSeconds: 300 });
+
+    const adopted = await sendAgentHeartbeat(fixture.dependencies, current);
+
+    expect(adopted.proxyReadTimeoutSeconds).toBe(300);
+    expect(fixture.liveHash()).toBe(
+      createTraefikStateHash(renderTraefikStaticConfig(fixture.paths, newPeers, 300))
+    );
+    expect(await readFile(fixture.paths.staticConfigPath, "utf8")).toContain('readTimeout: "300s"');
+  });
+
+  test("a failed reload of a changed timeout keeps the previous proxy and is retried", async () => {
+    const fixture = await heartbeatFixture();
+    const current = { ...fixture.initialConfig, trustedForwardedPeers: newPeers };
+    await fixture.reconcile(current);
+    fixture.docker.removeContainer.mockClear();
+    const previousHash = fixture.liveHash();
+    spyOn(console, "error").mockImplementation(() => {});
+    const failure = new Error("temporary image failure");
+    // The heartbeat's own reload and the following validation both fail once each.
+    fixture.docker.pullImage.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure);
+    fixture.respondWith({ ...current, proxyReadTimeoutSeconds: 300 });
+
+    const adopted = await sendAgentHeartbeat(fixture.dependencies, current);
+
+    expect(adopted.proxyReadTimeoutSeconds).toBe(300);
+    expect(fixture.liveHash()).toBe(previousHash);
+    expect(fixture.docker.removeContainer).not.toHaveBeenCalledWith(TRAEFIK_CONTAINER_NAME, true);
+
+    await sendAgentHeartbeat(fixture.dependencies, adopted);
+    expect(fixture.liveHash()).toBe(previousHash);
+    expect(fixture.validationFailures).toEqual([failure]);
+
+    await sendAgentHeartbeat(fixture.dependencies, adopted);
+    expect(fixture.liveHash()).toBe(
+      createTraefikStateHash(renderTraefikStaticConfig(fixture.paths, newPeers, 300))
+    );
+  });
+
+  test("work leased before a timeout change does not put Traefik back on the old timeout", async () => {
+    const fixture = await heartbeatFixture();
+    const adoptedConfig = createAdoptedTraefikConfig();
+    // A long build is leased while the server is on the default timeout.
+    const leasedForBuild = { ...fixture.initialConfig, trustedForwardedPeers: newPeers };
+    await fixture.reconcile(leasedForBuild);
+    // The owner saves 300 seconds and the next heartbeat recreates Traefik with it.
+    fixture.respondWith({ ...leasedForBuild, proxyReadTimeoutSeconds: 300 });
+    adoptedConfig.adopt(await sendAgentHeartbeat(fixture.dependencies, leasedForBuild));
+    const raisedHash = createTraefikStateHash(
+      renderTraefikStaticConfig(fixture.paths, newPeers, 300)
+    );
+    expect(fixture.liveHash()).toBe(raisedHash);
+    fixture.docker.ensureContainer.mockClear();
+    fixture.docker.removeContainer.mockClear();
+
+    // The build reaches its routing step still holding the config from its own lease.
+    await fixture.reconcile(adoptedConfig.forWork(leasedForBuild));
+
+    expect(fixture.docker.ensureContainer).not.toHaveBeenCalled();
+    expect(fixture.docker.removeContainer).not.toHaveBeenCalled();
+    expect(fixture.liveHash()).toBe(raisedHash);
+  });
+
+  test("the lease's own config would have recreated Traefik on the old timeout", async () => {
+    const fixture = await heartbeatFixture();
+    const leasedForBuild = { ...fixture.initialConfig, trustedForwardedPeers: newPeers };
+    await fixture.reconcile(leasedForBuild);
+    fixture.respondWith({ ...leasedForBuild, proxyReadTimeoutSeconds: 300 });
+    await sendAgentHeartbeat(fixture.dependencies, leasedForBuild);
+    fixture.docker.ensureContainer.mockClear();
+
+    await fixture.reconcile(leasedForBuild);
+
+    // This is the flap the adopted config prevents: the proxy is recreated at the default.
+    expect(fixture.docker.ensureContainer).toHaveBeenCalled();
+    expect(fixture.liveHash()).toBe(fixture.hashFor(newPeers));
+  });
+
+  test("an unchanged proxy read timeout does not restart Traefik", async () => {
+    const fixture = await heartbeatFixture();
+    const current = { ...fixture.initialConfig, proxyReadTimeoutSeconds: 300 };
+    await fixture.reconcile(current);
+    fixture.docker.ensureContainer.mockClear();
+    fixture.respondWith(current);
+
+    await sendAgentHeartbeat(fixture.dependencies, current);
+
+    expect(fixture.docker.ensureContainer).not.toHaveBeenCalled();
   });
 
   test("validation reconciles adopted config before sending each heartbeat, including lease config", async () => {

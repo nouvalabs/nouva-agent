@@ -1,3 +1,5 @@
+import { isServicePrivateHostname } from "./service-private-address.js";
+
 export const REDACTED_LOG_VALUE = "[REDACTED]";
 export const HIDDEN_ENVIRONMENT_COMMIT_MESSAGE = "[commit message hidden]";
 
@@ -544,6 +546,11 @@ function readBuiltImageReference(image: Record<string, unknown>): string | null 
  *
  * Only ids go into them. A name the customer chose, such as a hostname, a service name or the
  * image they deploy, is deliberately not here, so a secret typed into one is still searched for.
+ * The one exception is the service's private hostname (#527), which the payload names only once the
+ * control plane has built it from the service name: the agent reports it whole as the service's
+ * internal host, and a service called `api` with `OTEL_SERVICE_NAME=api` would otherwise have the
+ * host of every deployment's result redacted or refused. It is kept only as the whole field, so text
+ * that merely contains it is still searched.
  *
  * They are spelled out here rather than imported from `./agent.js`, whose `build*ContainerName`
  * helpers they match, because the public agent mirror cannot ship that module. A name that drifts
@@ -589,6 +596,9 @@ export function collectAgentWorkAssignedNames(payload: unknown): string[] {
   const scheduleRunId = readPayloadIdentifier(record, "scheduleRunId");
   if (scheduleRunId) {
     names.add(`nouva-worker-job-${service}-${scheduleRunId.slice(0, 8)}`);
+  }
+  if (isServicePrivateHostname(record.privateHostname)) {
+    names.add(record.privateHostname);
   }
   return [...names];
 }

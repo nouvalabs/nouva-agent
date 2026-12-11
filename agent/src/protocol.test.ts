@@ -515,6 +515,14 @@ describe("agent protocol", () => {
     expect(resolveAgentCapabilities(getAgentRuntimeConfig()).redisPersistenceModeV1).toBe(true);
   });
 
+  test("advertises the proxy read timeout so the control plane lets the owner change it", () => {
+    expect(resolveAgentCapabilities(getAgentRuntimeConfig()).proxyReadTimeoutV1).toBe(true);
+  });
+
+  test("advertises static response headers so the control plane releases builds that set them", () => {
+    expect(resolveAgentCapabilities(getAgentRuntimeConfig()).staticResponseHeadersV1).toBe(true);
+  });
+
   test("parses host metrics snapshots with cpu, memory, disk, and load data", () => {
     const snapshot = {
       currentCpuStat: "cpu  150 0 150 900 0 0 0 0 0 0\ncpu0 75 0 75 450 0 0 0 0 0 0",

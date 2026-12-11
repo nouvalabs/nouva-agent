@@ -21,6 +21,7 @@ import {
   REDACTION_CONTEXT_VERSION_DOCKER_LABEL,
 } from "./docker-api.js";
 import { toDockerResourceSettings } from "./docker-resource-limits.js";
+import { attachPrivateAddress, readPrivateHostname } from "./private-address.js";
 import type {
   AgentImageStoreMode,
   AppVolumeIdentity,
@@ -52,10 +53,13 @@ export const DEFAULT_WORKER_CRASH_LOOP_RESTART_COUNT = 3;
 
 type WorkerRuntimeDocker = Pick<
   DockerApiClient,
+  | "connectNetwork"
+  | "connectNetworkWithAliases"
   | "containerLogs"
   | "countContainerExits"
   | "createContainer"
   | "createVolume"
+  | "disconnectNetwork"
   | "ensureContainer"
   | "ensureNetwork"
   | "inspectContainer"
@@ -1084,6 +1088,7 @@ export async function deployWorkerRuntime(
 ): Promise<Record<string, unknown>> {
   assertReplicaCount(payload.replicaCount);
   assertVolumeWorkerPayload(payload);
+  const privateHostname = readPrivateHostname(payload.privateHostname);
   const clock = options.clock ?? SYSTEM_WORKER_SHUTDOWN_CLOCK;
   const progress = (line: string) => options.onProgress?.(line);
   const policy = resolveWorkerShutdownPolicy(payload);
@@ -1396,6 +1401,35 @@ export async function deployWorkerRuntime(
     if (candidateSpecs.length > 0) {
       progress(`New worker container(s) ready: ${candidateNames.join(", ")}`);
     }
+    if (privateHostname) {
+      // Every replica of the new version answers at the private hostname, and only once all of them
+      // are ready: a failure up to here discards them without one ever having answered there.
+      const reconnected: typeof candidateSpecs = [];
+      for (const candidate of candidateSpecs) {
+        const attachment = await attachPrivateAddress(docker, {
+          networkName: candidate.projectNetwork,
+          containerName: candidate.containerName,
+          hostname: privateHostname,
+        });
+        if (attachment === "reconnected") {
+          reconnected.push(candidate);
+        }
+      }
+      // The reconnect reset each replica's open connections; one that does not survive that fails
+      // the rollout before the previous version is retired. Checked together, so the wait for a
+      // worker without a health check to stay up is paid once rather than once per replica.
+      await Promise.all(
+        reconnected.map((candidate) =>
+          waitForWorkerReadiness(docker, {
+            containerName: candidate.containerName,
+            hasHealthcheck: candidate.hasHealthcheck,
+            ignoreEarlierRestarts: true,
+            now: clock.now,
+            wait: clock.wait,
+          })
+        )
+      );
+    }
   } catch (error) {
     const candidatesStopped = await discardFailedCandidates(
       candidateNames.filter((name) => !adoptedLiveReplicas.has(name))
@@ -1504,6 +1538,17 @@ export async function deployWorkerRuntime(
   for (const [index, container] of retiredContainers.entries()) {
     if (!mayStillRun(retiredReports[index])) {
       await removeRetired(container);
+    } else if (privateHostname) {
+      // A retired process that would not stop still answers at the private hostname; taking it off
+      // the project network stops that. Best effort, like the removal it stands in for.
+      try {
+        await docker.disconnectNetwork(projectNetwork, getContainerIdentifier(container), true);
+      } catch (error) {
+        console.warn(
+          `Failed to take retired worker ${getContainerName(container)} off its network`,
+          error
+        );
+      }
     }
   }
   for (const container of previousContainers) {
@@ -1564,6 +1609,9 @@ export async function deployWorkerRuntime(
 
   return {
     imageUrl: payload.imageUrl,
+    // The service's address, not a replica's: it answers at every live replica, and at none while
+    // the worker is scaled to zero.
+    ...(privateHostname ? { internalHost: privateHostname } : {}),
     runtimeMetadata: {
       image: payload.imageUrl,
       imageStoreMode: environment.imageStoreMode,

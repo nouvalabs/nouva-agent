@@ -18,7 +18,8 @@ export interface AgentHeartbeatDependencies {
 }
 
 /**
- * Applies changed forwarding trust before returning a successful response's config. Runtime
+ * Applies changed forwarding trust or proxy read timeout before returning a successful response's
+ * config. Both live in Traefik's static config, so a change recreates the proxy. Runtime
  * failures are best effort: adopt the config and let validation retry on following heartbeats.
  * Transport/registration failures remain heartbeat failures.
  */
@@ -44,7 +45,8 @@ export async function sendAgentHeartbeat(
 
   if (
     JSON.stringify(next.trustedForwardedPeers ?? []) !==
-    JSON.stringify(config.trustedForwardedPeers ?? [])
+      JSON.stringify(config.trustedForwardedPeers ?? []) ||
+    next.proxyReadTimeoutSeconds !== config.proxyReadTimeoutSeconds
   ) {
     try {
       await dependencies.reconcileTraefik(next);

@@ -1,5 +1,6 @@
 import type { AgentServerMetricPayload } from "@repo/runtime/agent-metrics";
 import type { DeploymentReleasePlan } from "@repo/runtime/release-phases";
+import type { StaticResponseHeader } from "@repo/runtime/static-response-headers";
 
 export type {
   AgentMetricsEnvelope,
@@ -284,6 +285,8 @@ export interface AppStaticBuildConfig {
   buildRoot: string;
   publishDirectory: string;
   spaFallback: boolean;
+  /** Absent from control planes that predate #531. */
+  responseHeaders?: StaticResponseHeader[];
 }
 
 export type AppBuildConfig =
@@ -317,6 +320,10 @@ export type AgentCapabilities = {
   workerShutdownPolicyV1?: boolean;
   releasePhasesV1?: boolean;
   redisPersistenceModeV1?: boolean;
+  proxyReadTimeoutV1?: boolean;
+  staticResponseHeadersV1?: boolean;
+  domainPathRoutesV1?: boolean;
+  servicePrivateAddressV1?: boolean;
   [key: string]: boolean | undefined;
 };
 
@@ -366,6 +373,11 @@ export interface AgentRuntimeConfig {
   clientIngressPlaceholderUrl: string;
   /** Edge peers whose forwarding headers the local proxy keeps. The control plane owns this list. */
   trustedForwardedPeers: string[];
+  /**
+   * The owner's read timeout for the public proxy entrypoints. Absent means Traefik's default, and
+   * the control plane sends it only to agents that report `proxyReadTimeoutV1`.
+   */
+  proxyReadTimeoutSeconds?: number;
   observability: AgentObservabilityConfig;
   privateRegistry?: {
     host: string;
@@ -555,6 +567,11 @@ export interface AppDeployPayload {
   clientIngressConfigHash?: string;
   /** The deployment's snapshot of its release phases; absent when it has none. */
   releaseJobs?: DeploymentReleasePlan | null;
+  /**
+   * The service's stable private hostname, unvalidated as it came off the wire; the rollout checks
+   * it before using it. Absent from a control plane older than #527 or one that does not offer it.
+   */
+  privateHostname?: unknown;
 }
 
 export interface DeployOnlyPayload {
@@ -576,6 +593,8 @@ export interface DeployOnlyPayload {
   providedHostname?: string;
   customHostnames?: string[];
   clientIngressConfigHash?: string;
+  /** See `AppDeployPayload.privateHostname`. */
+  privateHostname?: unknown;
 }
 
 /**
@@ -618,6 +637,8 @@ export interface WorkerDeployPayload {
   runtimeMetadata?: RuntimeMetadata | null;
   /** The deployment's snapshot of its release phases; absent when it has none. */
   releaseJobs?: DeploymentReleasePlan | null;
+  /** See `AppDeployPayload.privateHostname`. */
+  privateHostname?: unknown;
 }
 
 export interface WorkerDeployOnlyPayload {
@@ -640,6 +661,8 @@ export interface WorkerDeployOnlyPayload {
   volume?: AppVolumeIdentity | null;
   resourceLimits: EffectiveServiceResourceLimits;
   runtimeMetadata?: RuntimeMetadata | null;
+  /** See `AppDeployPayload.privateHostname`. */
+  privateHostname?: unknown;
 }
 
 export interface WorkerJobPayload {
@@ -956,6 +979,11 @@ export interface SyncRoutingPayload {
   ingressPort: number;
   clientIngressConfigHash?: string;
   runtimeMetadata?: RuntimeMetadata | null;
+  /**
+   * All of this service's path routes, sent only to an agent that reports `domainPathRoutesV1`.
+   * Absent leaves the service's path route file as it is; an empty list removes it.
+   */
+  pathRoutes?: unknown;
 }
 
 export function getDefaultAgentCapabilities(): AgentCapabilities {
@@ -994,6 +1022,18 @@ export function getDefaultAgentCapabilities(): AgentCapabilities {
     // before the container starts, and that Redis backups and restores are verified in the
     // service image. Without it the control plane refuses append-only persistence.
     redisPersistenceModeV1: true,
+    // Declares that `proxyReadTimeoutSeconds` is rendered onto the public Traefik entrypoints.
+    // Without it the control plane refuses to change the server's proxy read timeout.
+    proxyReadTimeoutV1: true,
+    // Declares that a Static-mode build renders the site's response headers into its web server
+    // config. Without it, a static build that sets any waits in the queue.
+    staticResponseHeadersV1: true,
+    // Declares that `sync_routing` renders the payload's `pathRoutes` into Traefik routers on the
+    // service's hostnames. Without it the control plane refuses to create a path route.
+    domainPathRoutesV1: true,
+    // Declares that an app or worker rollout gives the release its `privateHostname` as a network
+    // alias once it has passed readiness, and reports that hostname as the service's internal host.
+    servicePrivateAddressV1: true,
   };
 }
 

@@ -14,6 +14,11 @@ import {
 import { isIP } from "node:net";
 import path from "node:path";
 
+import type { DomainPathRoute } from "@repo/runtime/path-routes";
+import {
+  DEFAULT_PROXY_READ_TIMEOUT_SECONDS,
+  MAX_PROXY_READ_TIMEOUT_SECONDS,
+} from "@repo/runtime/proxy-read-timeout";
 import {
   type DockerApiClient,
   DockerApiError,
@@ -72,6 +77,7 @@ export interface TraefikRuntimeInput {
   image: string;
   acmeEmail: string | null;
   trustedForwardedPeers?: readonly string[];
+  proxyReadTimeoutSeconds?: number;
 }
 
 export interface TraefikRuntimeDeps {
@@ -267,6 +273,35 @@ function selectTrustedForwardedPeers(peers: readonly string[] | undefined): stri
   return selected;
 }
 
+/**
+ * The read timeout to render, or null to keep Traefik's default by rendering nothing. Keeping the
+ * default unrendered is what leaves the static config, and with it the state hash, unchanged for a
+ * server that never set one, so this setting does not restart any proxy that does not use it.
+ * Above the maximum the value is held at the maximum: a control plane that allows more than this
+ * agent does still gets as close to the owner's choice as the agent will go.
+ */
+function selectProxyReadTimeoutSeconds(value: number | undefined): number | null {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value <= DEFAULT_PROXY_READ_TIMEOUT_SECONDS
+  ) {
+    return null;
+  }
+
+  return Math.min(value, MAX_PROXY_READ_TIMEOUT_SECONDS);
+}
+
+function renderEntrypointTransport(readTimeoutSeconds: number | null): string[] {
+  return readTimeoutSeconds === null
+    ? []
+    : [
+        "    transport:",
+        "      respondingTimeouts:",
+        `        readTimeout: "${readTimeoutSeconds}s"`,
+      ];
+}
+
 function buildTraefikRuntimeConfig(input: TraefikRuntimeInput): AgentRuntimeConfig {
   return {
     heartbeatIntervalSeconds: 30,
@@ -291,6 +326,9 @@ function buildTraefikRuntimeConfig(input: TraefikRuntimeInput): AgentRuntimeConf
     localTraefikNetwork: input.networkName,
     clientIngressPlaceholderUrl: "https://nouva.sh/_nouva/domain-pending",
     trustedForwardedPeers: [...(input.trustedForwardedPeers ?? [])],
+    ...(input.proxyReadTimeoutSeconds !== undefined
+      ? { proxyReadTimeoutSeconds: input.proxyReadTimeoutSeconds }
+      : {}),
     observability: {
       enabled: false,
       organizationId: null,
@@ -634,7 +672,13 @@ export function buildTraefikRouteConfig(route: TraefikRouteConfig): string {
   const customHttpsRouterName = `https-${route.fileKey}`;
   const redirectMiddlewareName = `redirect-${route.fileKey}`;
   const replacePathMiddlewareName = `replace-path-${route.fileKey}`;
-  const serviceName = `svc-${route.fileKey}`;
+  // A backend that must not see the request's Host is the platform's placeholder origin, not the
+  // customer's container. Path routes on other services' hostnames reach a target through
+  // `svc-<target>` without this file's path rewrite, so the placeholder gets another name: a path
+  // router aimed at a target with no runtime then has no service and falls back to the domain's own
+  // service, instead of forwarding end users' requests, cookies included, to the platform origin.
+  const serviceName =
+    route.passHostHeader === false ? `placeholder-${route.fileKey}` : `svc-${route.fileKey}`;
   const lines = ["http:", "  routers:"];
 
   if (providedHostnames.length > 0) {
@@ -696,9 +740,15 @@ export function buildTraefikRouteConfig(route: TraefikRouteConfig): string {
 
 export function renderTraefikStaticConfig(
   paths: TraefikRuntimePaths,
-  trustedForwardedPeers?: readonly string[]
+  trustedForwardedPeers?: readonly string[],
+  proxyReadTimeoutSeconds?: number
 ): string {
   const forwardingPeers = selectTrustedForwardedPeers(trustedForwardedPeers);
+  // Traefik has no per-router read timeout, so the owner's value applies to both public
+  // entrypoints: `web` carries provided hostnames from the edge, `websecure` custom domains.
+  const transport = renderEntrypointTransport(
+    selectProxyReadTimeoutSeconds(proxyReadTimeoutSeconds)
+  );
 
   return serializeYaml([
     "api:",
@@ -722,10 +772,12 @@ export function renderTraefikStaticConfig(
           ...forwardingPeers.map((peer) => `        - ${peer}`),
         ]
       : []),
+    ...transport,
     // websecure is deliberately left untrusting: it terminates the customer's own certificate
     // with the browser on the other end, so nothing forwards to it.
     "  websecure:",
     '    address: ":443"',
+    ...transport,
     `  ${TRAEFIK_API_ENTRYPOINT}:`,
     '    address: ":8082"',
     // Request metrics ride the existing admin entrypoint, which is already bound to
@@ -875,6 +927,93 @@ export async function deleteLocalTraefikRoute(
   await deleteTraefikRouteFile(paths, serviceId);
 }
 
+/**
+ * Host routers keep Traefik's default priority, the length of their rule, which grows with every
+ * hostname on the service. Path routers sit above any such rule, and among themselves the longer
+ * prefix wins: under whole-segment matching, two prefixes that both match a path differ in length.
+ * Kept well under the 32-bit ceiling Traefik reserves its internal routers above.
+ */
+export const PATH_ROUTE_PRIORITY_BASE = 100_000_000;
+
+function buildPathRouteRule(route: DomainPathRoute): string {
+  return `Host(\`${route.hostname}\`) && (Path(\`${route.pathPrefix}\`) || PathPrefix(\`${route.pathPrefix}/\`))`;
+}
+
+/**
+ * Renders a service's path routes. Each router points at the target's own load balancer,
+ * `svc-<target>`, which the target's route file defines and every rollout and rollback rewrites,
+ * so a path route follows the target's live release exactly as its host route does. While the
+ * target has no route file, or only the placeholder route (which names its service otherwise), the
+ * router has no service, Traefik leaves it out, and the prefix falls back to the domain's own
+ * service instead of failing.
+ *
+ * A custom hostname's plain HTTP is already redirected by its host router, so only HTTPS gets a
+ * path router. `tls: {}` serves the certificate the host router obtained for the hostname rather
+ * than asking the resolver for another one.
+ */
+export function buildTraefikPathRouteConfig(routes: readonly DomainPathRoute[]): string {
+  const lines = ["http:", "  routers:"];
+  for (const route of routes) {
+    const custom = route.hostnameKind === "custom";
+    lines.push(
+      `    path-${route.id}:`,
+      `      rule: "${buildPathRouteRule(route)}"`,
+      `      priority: ${PATH_ROUTE_PRIORITY_BASE + route.pathPrefix.length}`,
+      "      entryPoints:",
+      `        - ${custom ? "websecure" : "web"}`,
+      ...(route.stripPrefix ? ["      middlewares:", `        - strip-path-${route.id}`] : []),
+      `      service: svc-${route.targetServiceId}`,
+      ...(custom ? ["      tls: {}"] : [])
+    );
+  }
+
+  const stripped = routes.filter((route) => route.stripPrefix);
+  if (stripped.length > 0) {
+    lines.push("  middlewares:");
+    for (const route of stripped) {
+      lines.push(
+        `    strip-path-${route.id}:`,
+        "      stripPrefix:",
+        "        prefixes:",
+        `          - ${route.pathPrefix}`
+      );
+    }
+  }
+
+  return serializeYaml(lines);
+}
+
+function getTraefikPathRouteFilePath(paths: TraefikRuntimePaths, serviceId: string): string {
+  return path.join(paths.dynamicDir, `${serviceId}.paths.yml`);
+}
+
+/**
+ * Writes the path routes on a service's hostnames to a file of their own, next to the service's
+ * route file, so the many places that rewrite the route file during a rollout never touch them.
+ */
+export async function writeTraefikPathRouteFile(
+  paths: TraefikRuntimePaths,
+  serviceId: string,
+  routes: readonly DomainPathRoute[]
+): Promise<void> {
+  if (routes.length === 0) {
+    await deleteTraefikPathRouteFile(paths, serviceId);
+    return;
+  }
+
+  await writeManagedFile(
+    getTraefikPathRouteFilePath(paths, serviceId),
+    buildTraefikPathRouteConfig(routes)
+  );
+}
+
+export async function deleteTraefikPathRouteFile(
+  paths: TraefikRuntimePaths,
+  serviceId: string
+): Promise<void> {
+  await rm(getTraefikPathRouteFilePath(paths, serviceId), { force: true });
+}
+
 export async function reconcileTraefikRuntime(
   docker: DockerApiClient,
   config: AgentRuntimeConfig,
@@ -885,7 +1024,11 @@ export async function reconcileTraefikRuntime(
   await ensureTraefikState(paths);
   await docker.ensureNetwork(config.localTraefikNetwork);
 
-  const staticConfig = renderTraefikStaticConfig(paths, config.trustedForwardedPeers);
+  const staticConfig = renderTraefikStaticConfig(
+    paths,
+    config.trustedForwardedPeers,
+    config.proxyReadTimeoutSeconds
+  );
   await writeManagedFile(paths.staticConfigPath, staticConfig);
   const stateHash = createTraefikStateHash(staticConfig);
   const current = await docker.inspectContainer(TRAEFIK_CONTAINER_NAME);

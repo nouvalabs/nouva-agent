@@ -30,6 +30,7 @@ export interface DeployAppImageInput {
   clientIngressConfigHash?: string;
   releaseJobs?: AppDeployPayload["releaseJobs"];
   platformGeneratedValues?: AppDeployPayload["platformGeneratedValues"];
+  privateHostname?: AppDeployPayload["privateHostname"];
 }
 
 /** The scoped BuildKit daemon a deploy builds against, and the memory it was capped at. */

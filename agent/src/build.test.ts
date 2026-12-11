@@ -6,7 +6,7 @@ import {
   BuildctlExecutionError,
   buildDockerfileBuildctlArgs,
   buildRailpackBuildctlArgs,
-  buildStaticNginxConfig,
+  buildRailpackPrepareArgs,
   buildStaticRuntimeDockerfile,
   classifyBuildFailure,
   createBuildLogEmitter,
@@ -101,6 +101,47 @@ describe("build helpers", () => {
     });
   });
 
+  test("carries a static site's response headers and defaults a config without any to none", () => {
+    const headers = [{ path: "/*", name: "X-Frame-Options", value: "DENY" }];
+
+    expect(
+      normalizeAppBuildSettings("static", {
+        buildRoot: ".",
+        publishDirectory: "dist",
+        spaFallback: true,
+        responseHeaders: headers,
+      }).appBuildConfig
+    ).toEqual({
+      buildRoot: ".",
+      publishDirectory: "dist",
+      spaFallback: true,
+      responseHeaders: headers,
+    });
+    expect(
+      normalizeAppBuildSettings("static", {
+        buildRoot: ".",
+        publishDirectory: "dist",
+        spaFallback: false,
+      }).appBuildConfig
+    ).toEqual({
+      buildRoot: ".",
+      publishDirectory: "dist",
+      spaFallback: false,
+      responseHeaders: [],
+    });
+  });
+
+  test("refuses a static build whose response headers would break out of the server config", () => {
+    expect(() =>
+      normalizeAppBuildSettings("static", {
+        buildRoot: ".",
+        publishDirectory: "dist",
+        spaFallback: false,
+        responseHeaders: [{ path: "/*", name: "X-Test", value: "a\n}\nserver {" }],
+      })
+    ).toThrow("Response header 1: Header value may contain printable ASCII characters only");
+  });
+
   test("builds dockerfile buildctl args with target stage", () => {
     expect(
       buildDockerfileBuildctlArgs({
@@ -136,6 +177,71 @@ describe("build helpers", () => {
     );
   });
 
+  test("exposes service variables to dockerfile builds as secrets named after them", () => {
+    const args = buildDockerfileBuildctlArgs({
+      buildkitAddress: "tcp://127.0.0.1:1234",
+      buildArgs: { SENTRY_AUTH_TOKEN: "sntrys_value", NPM_TOKEN: "npm_value" },
+      secretEnvKeys: ["SENTRY_AUTH_TOKEN", "NPM_TOKEN", "npm-token"],
+      contextDir: "/tmp/repo",
+      dockerfileDir: "/tmp/repo",
+      dockerfileName: "Dockerfile",
+      output: "type=oci,dest=/tmp/out.tar",
+    });
+
+    const secrets = args.flatMap((arg, index) => (args[index - 1] === "--secret" ? [arg] : []));
+    expect(secrets).toEqual([
+      "id=NPM_TOKEN,env=NPM_TOKEN",
+      "id=SENTRY_AUTH_TOKEN,env=SENTRY_AUTH_TOKEN",
+      "id=npm-token,env=npm-token",
+    ]);
+    // Only names travel in a secret spec: buildctl reads each value from its own environment.
+    expect(secrets.join(" ")).not.toMatch(/sntrys_value|npm_value/);
+    // Existing Dockerfiles that read these as ARGs keep working.
+    expect(args).toContain("build-arg:NPM_TOKEN=npm_value");
+    expect(args).toContain("build-arg:SENTRY_AUTH_TOKEN=sntrys_value");
+  });
+
+  test("lists dockerfile build secrets in the same order whatever order the variables come in", () => {
+    const argsFor = (secretEnvKeys: string[]) =>
+      buildDockerfileBuildctlArgs({
+        buildkitAddress: "tcp://127.0.0.1:1234",
+        secretEnvKeys,
+        contextDir: "/tmp/repo",
+        dockerfileDir: "/tmp/repo",
+        dockerfileName: "Dockerfile",
+        output: "type=oci,dest=/tmp/out.tar",
+      });
+
+    expect(argsFor(["B", "A", "C"])).toEqual(argsFor(["C", "B", "A"]));
+  });
+
+  test("skips variables whose names would add fields to buildctl's secret spec", () => {
+    const args = buildDockerfileBuildctlArgs({
+      buildkitAddress: "tcp://127.0.0.1:1234",
+      secretEnvKeys: ["A,src=/etc/hostname,env=", "OK_TOKEN"],
+      contextDir: "/tmp/repo",
+      dockerfileDir: "/tmp/repo",
+      dockerfileName: "Dockerfile",
+      output: "type=oci,dest=/tmp/out.tar",
+    });
+
+    expect(args.filter((arg) => arg === "--secret")).toHaveLength(1);
+    expect(args).toContain("id=OK_TOKEN,env=OK_TOKEN");
+    expect(args.some((arg) => arg.includes("/etc/hostname"))).toBe(false);
+  });
+
+  test("adds no secrets to a dockerfile build without variables", () => {
+    const args = buildDockerfileBuildctlArgs({
+      buildkitAddress: "tcp://127.0.0.1:1234",
+      contextDir: "/tmp/repo",
+      dockerfileDir: "/tmp/repo",
+      dockerfileName: "Dockerfile",
+      output: "type=oci,dest=/tmp/out.tar",
+    });
+
+    expect(args).not.toContain("--secret");
+  });
+
   test("replaces buildctl command failures without retaining argv or build arguments", () => {
     const unsafeError = new Error(
       "Command failed: buildctl --opt build-arg:Q=x --opt build-arg:UV=yz"
@@ -151,25 +257,25 @@ describe("build helpers", () => {
     expect(safeError.cause).toBeUndefined();
   });
 
-  test("generates static runtime artifacts with SPA fallback", () => {
-    expect(
-      buildStaticRuntimeDockerfile({
-        intermediateImageUrl: "127.0.0.1:5000/nouva-app:dep-1-static-build",
-        publishDirectoryInImage: "/app/dist",
-        spaFallback: true,
-      })
-    ).toContain("COPY --from=127.0.0.1:5000/nouva-app:dep-1-static-build /app/dist/");
+  test("generates the static runtime from a registry image with the generated server config", () => {
+    const dockerfile = buildStaticRuntimeDockerfile({
+      intermediateImageUrl: "127.0.0.1:5000/nouva-app:dep-1-static-build",
+      publishDirectoryInImage: "/app/dist",
+    });
 
-    expect(buildStaticNginxConfig(true)).toContain("try_files $uri $uri/ /index.html;");
+    expect(dockerfile).toContain(
+      "COPY --from=127.0.0.1:5000/nouva-app:dep-1-static-build /app/dist/ /usr/share/nginx/html/"
+    );
+    expect(dockerfile).toContain("COPY nginx.conf /etc/nginx/conf.d/default.conf\nRUN nginx -t\n");
   });
 
-  test("generates static runtime artifacts from a local build context", () => {
-    expect(
-      buildStaticRuntimeDockerfile({
-        publishDirectoryInContext: "static-export/app/dist",
-        spaFallback: false,
-      })
-    ).toContain("COPY static-export/app/dist/ /usr/share/nginx/html/");
+  test("generates the static runtime from a local build context with the generated server config", () => {
+    const dockerfile = buildStaticRuntimeDockerfile({
+      publishDirectoryInContext: "static-export/app/dist",
+    });
+
+    expect(dockerfile).toContain("COPY static-export/app/dist/ /usr/share/nginx/html/");
+    expect(dockerfile).toContain("COPY nginx.conf /etc/nginx/conf.d/default.conf\nRUN nginx -t\n");
   });
 
   test("passes env var keys as buildctl secrets for railpack builds", () => {
@@ -186,6 +292,43 @@ describe("build helpers", () => {
     expect(args).toContain("--secret");
     expect(args).toContain("id=DATABASE_URL,env=DATABASE_URL");
     expect(args).toContain("id=ACCESS_KEY_ID,env=ACCESS_KEY_ID");
+  });
+
+  test("skips variables whose names would add fields to buildctl's secret spec in railpack builds", () => {
+    const args = buildRailpackBuildctlArgs({
+      buildkitAddress: "tcp://127.0.0.1:1234",
+      buildRootDir: "/tmp/repo",
+      planDir: "/tmp/nouva-railpack-plan-abc",
+      planFileName: "railpack-plan.json",
+      output: "type=oci,dest=/tmp/out.tar",
+      envVarKeys: ["A,src=/etc/hostname,env=", "OK_TOKEN"],
+    });
+
+    expect(args.filter((arg) => arg === "--secret")).toHaveLength(1);
+    expect(args).toContain("id=OK_TOKEN,env=OK_TOKEN");
+    expect(args.some((arg) => arg.includes("/etc/hostname"))).toBe(false);
+  });
+
+  test("plans railpack secrets only for the variables buildctl supplies", () => {
+    const envVarKeys = ["A,src=/etc/hostname,env=", "OK_TOKEN"];
+    const prepareArgs = buildRailpackPrepareArgs({
+      planFile: "/tmp/plan/railpack-plan.json",
+      infoFile: "/tmp/plan/railpack-info.json",
+      envVarKeys,
+      buildRootDir: "/tmp/repo",
+    });
+
+    expect(prepareArgs).toEqual([
+      "prepare",
+      "--plan-out",
+      "/tmp/plan/railpack-plan.json",
+      "--info-out",
+      "/tmp/plan/railpack-info.json",
+      "--env",
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: railpack expands it from its env.
+      "OK_TOKEN=${OK_TOKEN}",
+      "/tmp/repo",
+    ]);
   });
 
   test("omits secrets when no env var keys provided", () => {

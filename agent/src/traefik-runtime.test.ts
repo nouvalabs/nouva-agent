@@ -2,15 +2,22 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import type { DomainPathRoute } from "@repo/runtime/path-routes";
+import {
+  DEFAULT_PROXY_READ_TIMEOUT_SECONDS,
+  MAX_PROXY_READ_TIMEOUT_SECONDS,
+} from "@repo/runtime/proxy-read-timeout";
 
 import { DockerApiError, type DockerContainerInspection } from "./docker-api.js";
 import type { AgentRuntimeConfig } from "./protocol.js";
 import {
   buildTraefikContainerSpec,
+  buildTraefikPathRouteConfig,
   buildTraefikRouteConfig,
   collectTraefikValidationChecks,
   countDeclaredTraefikRouters,
   createTraefikStateHash,
+  deleteTraefikPathRouteFile,
   ensureTraefikState,
   getTraefikRuntimePaths,
   reconcileTraefikRuntime,
@@ -24,6 +31,7 @@ import {
   TRAEFIK_CONFIG_HASH_LABEL,
   TRAEFIK_CONTAINER_NAME,
   TRAEFIK_IMAGE,
+  writeTraefikPathRouteFile,
   writeTraefikRouteFile,
 } from "./traefik-runtime.js";
 
@@ -161,6 +169,22 @@ describe("traefik-runtime", () => {
     expect(config).toContain("replace-path-svc-placeholder");
     expect(config).toContain("path: /_nouva/domain-pending");
     expect(config).toContain("url: https://nouva.sh");
+  });
+
+  // Path routes on other hostnames name `svc-<target>` and skip this file's path rewrite; were the
+  // placeholder named that, they would forward end users' requests to the platform origin.
+  test("never names the placeholder origin the way path routes reach a target", () => {
+    const config = buildTraefikRouteConfig({
+      fileKey: "svc_api",
+      customHostnames: ["pending.example.com"],
+      serviceUrl: "https://nouva.sh",
+      passHostHeader: false,
+      replacePath: "/_nouva/domain-pending",
+    });
+
+    expect(config).not.toContain("svc-svc_api");
+    expect(config).toContain("    placeholder-svc_api:");
+    expect(config).toContain("      service: placeholder-svc_api");
   });
 
   test("publishes request metrics on the loopback admin entrypoint only", async () => {
@@ -953,5 +977,254 @@ describe("traefik forwarded headers", () => {
     expect(
       docker.ensureContainer.mock.calls.map((call) => call[0].labels?.[TRAEFIK_CONFIG_HASH_LABEL])
     ).toEqual([trustedHash, trustedHash]);
+  });
+});
+
+describe("traefik proxy read timeout", () => {
+  const paths = getTraefikRuntimePaths("/var/lib/nouva-agent");
+  const edge = ["40.160.2.8/32"];
+
+  // The static config every agent rendered before the setting existed. A server that keeps the
+  // default must keep this exact text: any other byte changes the state hash, and a changed hash
+  // recreates Traefik and drops the connections open through it.
+  const configBeforeTheSetting = [
+    "api:",
+    "  insecure: true",
+    "  dashboard: true",
+    "ping:",
+    "  entryPoint: traefik",
+    "entryPoints:",
+    "  web:",
+    '    address: ":80"',
+    "    forwardedHeaders:",
+    "      trustedIPs:",
+    "        - 40.160.2.8/32",
+    "  websecure:",
+    '    address: ":443"',
+    "  traefik:",
+    '    address: ":8082"',
+    "metrics:",
+    "  prometheus:",
+    "    entryPoint: traefik",
+    "    addEntryPointsLabels: false",
+    "    addRoutersLabels: false",
+    "    addServicesLabels: true",
+    "providers:",
+    "  file:",
+    '    directory: "/var/lib/nouva-agent/traefik/dynamic"',
+    "    watch: true",
+    "certificatesResolvers:",
+    "  letsencrypt:",
+    "    acme:",
+    '      storage: "/var/lib/nouva-agent/traefik/acme/acme.json"',
+    "      httpChallenge:",
+    "        entryPoint: web",
+    "",
+  ].join("\n");
+
+  function entrypointBlock(config: string, name: string): string {
+    return config.split(`  ${name}:\n`)[1]?.split(/\n {2}\S/)[0] ?? "";
+  }
+
+  test.each([
+    { label: "no value", value: undefined },
+    { label: "the default", value: DEFAULT_PROXY_READ_TIMEOUT_SECONDS },
+  ])("renders the same config as before the setting for $label", ({ value }) => {
+    expect(renderTraefikStaticConfig(paths, edge, value)).toBe(configBeforeTheSetting);
+    expect(renderTraefikStaticConfig(paths, edge, value)).toBe(
+      renderTraefikStaticConfig(paths, edge)
+    );
+  });
+
+  test("applies the owner's value to both public entrypoints and not to the admin one", () => {
+    const config = renderTraefikStaticConfig(paths, edge, 300);
+    const timeout = [
+      "    transport:",
+      "      respondingTimeouts:",
+      '        readTimeout: "300s"',
+    ].join("\n");
+
+    expect(entrypointBlock(config, "web")).toContain(timeout);
+    expect(entrypointBlock(config, "websecure")).toContain(timeout);
+    expect(entrypointBlock(config, TRAEFIK_API_ENTRYPOINT)).not.toContain("transport:");
+    expect(config.match(/readTimeout/g)).toHaveLength(2);
+    // The trusted edge stays in place next to the timeout.
+    expect(entrypointBlock(config, "web")).toContain("        - 40.160.2.8/32");
+  });
+
+  test("renders the maximum and holds anything above it there", () => {
+    expect(renderTraefikStaticConfig(paths, edge, MAX_PROXY_READ_TIMEOUT_SECONDS)).toContain(
+      `readTimeout: "${MAX_PROXY_READ_TIMEOUT_SECONDS}s"`
+    );
+    const above = renderTraefikStaticConfig(paths, edge, 86_400);
+    expect(above).toContain(`readTimeout: "${MAX_PROXY_READ_TIMEOUT_SECONDS}s"`);
+    expect(above).not.toContain("86400");
+  });
+
+  test.each([
+    30,
+    0,
+    -5,
+    120.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+  ])("keeps Traefik's default for a value it must not render: %p", (value) => {
+    expect(renderTraefikStaticConfig(paths, edge, value)).toBe(configBeforeTheSetting);
+  });
+
+  test("leaves the running proxy alone for a server on the default", async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), "nouva-agent-traefik-"));
+    try {
+      const statePaths = getTraefikRuntimePaths(tempDir);
+      await ensureTraefikState(statePaths);
+      const currentHash = createTraefikStateHash(renderTraefikStaticConfig(statePaths, edge));
+      const docker = {
+        ensureNetwork: mock(async () => {}),
+        listNetworks: mock(async () => []),
+        connectNetwork: mock(async () => {}),
+        pullImage: mock(async () => {}),
+        removeContainer: mock(async () => {}),
+        inspectContainer: mock(async () => createTraefikInspection({ stateHash: currentHash })),
+        ensureContainer: mock(async () => TRAEFIK_CONTAINER_NAME),
+      };
+
+      await reconcileTraefikRuntime(
+        docker as never,
+        {
+          ...runtimeConfig,
+          trustedForwardedPeers: edge,
+          proxyReadTimeoutSeconds: DEFAULT_PROXY_READ_TIMEOUT_SECONDS,
+        },
+        { dataVolume: "nouva-agent-data", paths: statePaths }
+      );
+
+      expect(docker.ensureContainer).not.toHaveBeenCalled();
+      expect(docker.removeContainer).not.toHaveBeenCalled();
+    } finally {
+      resetTraefikRuntimeState();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("traefik path routes", () => {
+  const apiRoute: DomainPathRoute = {
+    id: "route_api",
+    hostname: "web-abc.up.nouva.cloud",
+    hostnameKind: "provided",
+    pathPrefix: "/api",
+    targetServiceId: "svc_api",
+    stripPrefix: false,
+  };
+
+  function routerBlock(config: string, routeId: string): string {
+    const start = config.indexOf(`    path-${routeId}:`);
+    const next = config.slice(start + 1).search(/\n {4}\S|\n {2}\S/);
+    return next === -1 ? config.slice(start) : config.slice(start, start + 1 + next);
+  }
+
+  function priorityOf(config: string, routeId: string): number {
+    return Number(/priority: (\d+)/.exec(routerBlock(config, routeId))?.[1]);
+  }
+
+  test("sends a provided hostname's prefix to the target's own load balancer over plain HTTP", () => {
+    const block = routerBlock(buildTraefikPathRouteConfig([apiRoute]), "route_api");
+
+    expect(block).toContain(
+      'rule: "Host(`web-abc.up.nouva.cloud`) && (Path(`/api`) || PathPrefix(`/api/`))"'
+    );
+    expect(block).toContain("- web\n");
+    expect(block).toContain("service: svc-svc_api");
+    expect(block).not.toContain("tls");
+    expect(block).not.toContain("middlewares");
+  });
+
+  test("serves a custom hostname's prefix over HTTPS with the hostname's existing certificate", () => {
+    const block = routerBlock(
+      buildTraefikPathRouteConfig([
+        { ...apiRoute, hostname: "example.com", hostnameKind: "custom" },
+      ]),
+      "route_api"
+    );
+
+    expect(block).toContain("- websecure");
+    expect(block).not.toContain("- web\n");
+    expect(block).toContain("tls: {}");
+    // A resolver here would order a second certificate for a hostname that already has one.
+    expect(block).not.toContain("certResolver");
+  });
+
+  test("strips the prefix only for a route that asks for it", () => {
+    const config = buildTraefikPathRouteConfig([
+      apiRoute,
+      { ...apiRoute, id: "route_docs", pathPrefix: "/docs", stripPrefix: true },
+    ]);
+
+    expect(routerBlock(config, "route_api")).not.toContain("strip-path-");
+    expect(routerBlock(config, "route_docs")).toContain("- strip-path-route_docs");
+    expect(config).toContain(
+      "    strip-path-route_docs:\n      stripPrefix:\n        prefixes:\n          - /docs\n"
+    );
+    expect(config).not.toContain("strip-path-route_api:");
+  });
+
+  test("ranks a longer prefix above a shorter one, and both above any host router", () => {
+    const config = buildTraefikPathRouteConfig([
+      apiRoute,
+      { ...apiRoute, id: "route_v2", pathPrefix: "/api/v2" },
+    ]);
+    const crowdedHostRule = buildTraefikRouteConfig({
+      fileKey: "svc_web",
+      customHostnames: Array.from(
+        { length: 200 },
+        (_, index) => `${"a".repeat(60)}${index}.example.com`
+      ),
+      serviceUrl: "http://web:3000",
+    });
+    const hostRuleLength = /rule: "(.*)"/.exec(crowdedHostRule)?.[1]?.length ?? 0;
+
+    expect(priorityOf(config, "route_v2")).toBeGreaterThan(priorityOf(config, "route_api"));
+    expect(priorityOf(config, "route_api")).toBeGreaterThan(hostRuleLength);
+  });
+
+  test("declares one router per route for the routes health check", () => {
+    expect(
+      countDeclaredTraefikRouters(
+        buildTraefikPathRouteConfig([
+          apiRoute,
+          { ...apiRoute, id: "route_docs", pathPrefix: "/docs", stripPrefix: true },
+        ])
+      )
+    ).toBe(2);
+  });
+
+  test("keeps path routes in their own file and removes it with the last route", async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), "nouva-agent-traefik-"));
+    try {
+      const paths = getTraefikRuntimePaths(tempDir);
+      await ensureTraefikState(paths);
+      await writeTraefikRouteFile(
+        paths,
+        "svc_web",
+        { providedHostname: "web-abc.up.nouva.cloud" },
+        "http://web:3000"
+      );
+      const hostRoute = await readFile(path.join(paths.dynamicDir, "svc_web.yml"), "utf8");
+
+      await writeTraefikPathRouteFile(paths, "svc_web", [apiRoute]);
+      expect(await readFile(path.join(paths.dynamicDir, "svc_web.paths.yml"), "utf8")).toBe(
+        buildTraefikPathRouteConfig([apiRoute])
+      );
+
+      await writeTraefikPathRouteFile(paths, "svc_web", []);
+      await expect(stat(path.join(paths.dynamicDir, "svc_web.paths.yml"))).rejects.toThrow();
+
+      await writeTraefikPathRouteFile(paths, "svc_web", [apiRoute]);
+      await deleteTraefikPathRouteFile(paths, "svc_web");
+      await expect(stat(path.join(paths.dynamicDir, "svc_web.paths.yml"))).rejects.toThrow();
+      expect(await readFile(path.join(paths.dynamicDir, "svc_web.yml"), "utf8")).toBe(hostRoute);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

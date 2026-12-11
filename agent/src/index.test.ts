@@ -8101,3 +8101,243 @@ describe("Redis persistence modes and service-image verification (#529)", () => 
     expect(script).toContain("redis-server --port 6380 --bind 127.0.0.1 --dir /target");
   });
 });
+
+describe("app rollout private hostname (#527)", () => {
+  const PRIVATE_HOSTNAME = "app.k3j4h5g6.internal";
+  const PREVIOUS = "nouva-app-svc_1-previous";
+  const CANDIDATE = "nouva-app-svc_1-dep_1";
+  const NETWORK = `nouva-project-${hashProjectNetwork("proj_1")}`;
+
+  type Endpoint = { IPAddress: string; Aliases: string[] | null };
+
+  /**
+   * A host with the previous release already live at the private hostname. It records, in order,
+   * every step that changes who answers at the address or who receives traffic.
+   */
+  function createRollout(
+    options: {
+      candidateReady?: boolean;
+      /** Whether the candidate still accepts connections once the reconnect reset them. */
+      readyAfterReconnect?: boolean;
+      cutoverConfirms?: boolean;
+    } = {}
+  ) {
+    const events: string[] = [];
+    const containers = new Map<string, { running: boolean; networks: Record<string, Endpoint> }>([
+      [
+        PREVIOUS,
+        {
+          running: true,
+          networks: { [NETWORK]: { IPAddress: "172.18.0.4", Aliases: [PRIVATE_HOSTNAME] } },
+        },
+      ],
+    ]);
+    let routedUrl = `http://${PREVIOUS}:8080`;
+    const docker = {
+      ...createDockerMock(),
+      ensureContainer: mock(async (spec: DockerContainerSpec) => {
+        events.push(`create ${spec.name}`);
+        containers.set(spec.name, {
+          running: true,
+          networks: { [NETWORK]: { IPAddress: "172.18.0.9", Aliases: null } },
+        });
+        return "ctr_1";
+      }),
+      inspectContainer: mock(async (name: string) => {
+        const container = containers.get(name);
+        return container
+          ? {
+              Id: name,
+              Name: `/${name}`,
+              RestartCount: 0,
+              State: {
+                Running: container.running,
+                Status: container.running ? "running" : "exited",
+                ExitCode: 0,
+                OOMKilled: false,
+              },
+              NetworkSettings: { Networks: structuredClone(container.networks) },
+            }
+          : null;
+      }),
+      disconnectNetwork: mock(async (network: string, name: string) => {
+        events.push(`disconnect ${name}`);
+        delete containers.get(name)?.networks[network];
+      }),
+      connectNetworkWithAliases: mock(
+        async (network: string, name: string, aliases: readonly string[]) => {
+          events.push(`alias ${name} ${aliases.join(",")}`);
+          const container = containers.get(name);
+          if (container) {
+            // Docker picks the address: the reconnect never asks for the old one back.
+            container.networks[network] = { IPAddress: "172.18.0.10", Aliases: [...aliases] };
+          }
+        }
+      ),
+      removeContainer: mock(async (name: string) => {
+        events.push(`remove ${name}`);
+        containers.delete(name);
+      }),
+      stopContainer: mock(async (name: string) => {
+        events.push(`stop ${name}`);
+        const container = containers.get(name);
+        if (container) container.running = false;
+      }),
+    };
+    const dependencies = {
+      ensureBaseRuntime: async () => {},
+      checkTcpConnect: async (address: string) => {
+        if (address === "172.18.0.4") return true;
+        events.push(`probe ${address}`);
+        return address === "172.18.0.10"
+          ? (options.readyAfterReconnect ?? true)
+          : (options.candidateReady ?? true);
+      },
+      fetchImpl: mock(async () =>
+        Response.json(
+          options.cutoverConfirms === false && routedUrl.includes(CANDIDATE)
+            ? []
+            : [{ name: "svc-svc_1@file", loadBalancer: { servers: [{ url: routedUrl }] } }]
+        )
+      ) as typeof fetch,
+      writeLocalTraefikRoute: mock(
+        async (_paths: unknown, _serviceId: string, _hosts: unknown, url: string) => {
+          events.push(`route ${url}`);
+          routedUrl = url;
+        }
+      ),
+      deleteLocalTraefikRoute: mock(async () => {}),
+      sleep: mock(async () => {}),
+    };
+    const payload: DeployAppImageInput = {
+      ...appRuntimePayload,
+      volume: null,
+      rollout: createRolloutConfig(),
+      runtimeMetadata: { containerName: PREVIOUS, internalPort: 8080 },
+      privateHostname: PRIVATE_HOSTNAME,
+    };
+    /** The containers that answer at the private hostname right now. */
+    const answering = () =>
+      [...containers.entries()]
+        .filter(
+          ([, container]) =>
+            container.running &&
+            container.networks[NETWORK]?.Aliases?.includes(PRIVATE_HOSTNAME) === true
+        )
+        .map(([name]) => name);
+    return { docker, dependencies, payload, events, answering };
+  }
+
+  test("moves the address to the new release once it is ready, before public traffic", async () => {
+    const { docker, dependencies, payload, events, answering } = createRollout();
+
+    const result = await deployAppImageWithDependencies(
+      dependencies,
+      docker as never,
+      runtimeConfig,
+      payload
+    );
+
+    expect(events).toEqual([
+      `create ${CANDIDATE}`,
+      `probe 172.18.0.9`,
+      `disconnect ${CANDIDATE}`,
+      `alias ${CANDIDATE} ${PRIVATE_HOSTNAME}`,
+      // The reconnect reset the candidate's connections; it is checked again before traffic moves.
+      `probe 172.18.0.10`,
+      `route http://${CANDIDATE}:8080`,
+      `stop ${PREVIOUS}`,
+      `remove ${PREVIOUS}`,
+    ]);
+    expect(answering()).toEqual([CANDIDATE]);
+    expect(result.internalHost).toBe(PRIVATE_HOSTNAME);
+    // A runtime instance is one container; the address belongs to the service.
+    expect(result.runtimeInstance.internalHost).toBe(CANDIDATE);
+  });
+
+  test("never gives the address to a candidate that fails its readiness check", async () => {
+    const { docker, dependencies, payload, answering } = createRollout({ candidateReady: false });
+
+    await expect(
+      deployAppImageWithDependencies(dependencies, docker as never, runtimeConfig, payload)
+    ).rejects.toThrow();
+
+    expect(docker.connectNetworkWithAliases).not.toHaveBeenCalled();
+    expect(answering()).toEqual([PREVIOUS]);
+  });
+
+  test("keeps traffic on the previous release when the candidate does not survive the reconnect", async () => {
+    const { docker, dependencies, payload, events, answering } = createRollout({
+      readyAfterReconnect: false,
+    });
+
+    await expect(
+      deployAppImageWithDependencies(dependencies, docker as never, runtimeConfig, payload)
+    ).rejects.toThrow();
+
+    expect(events).not.toContain(`route http://${CANDIDATE}:8080`);
+    expect(events).toContain(`remove ${CANDIDATE}`);
+    expect(answering()).toEqual([PREVIOUS]);
+  });
+
+  test("leaves the address with the restored release when the cutover is rolled back", async () => {
+    const { docker, dependencies, payload, events, answering } = createRollout({
+      cutoverConfirms: false,
+    });
+
+    await expect(
+      deployAppImageWithDependencies(dependencies, docker as never, runtimeConfig, payload)
+    ).rejects.toThrow();
+
+    expect(events).toContain(`remove ${CANDIDATE}`);
+    expect(events.at(-1)).toBe(`route http://${PREVIOUS}:8080`);
+    expect(answering()).toEqual([PREVIOUS]);
+  });
+
+  test("takes a previous release Docker could not retire off the network", async () => {
+    const { docker, dependencies, payload, events, answering } = createRollout();
+    const refuse = async (name: string) => {
+      if (name === PREVIOUS) throw new Error("Docker API timed out");
+    };
+    docker.stopContainer.mockImplementation(refuse);
+    docker.removeContainer.mockImplementation(refuse);
+
+    const result = await deployAppImageWithDependencies(
+      dependencies,
+      docker as never,
+      runtimeConfig,
+      payload
+    );
+
+    expect(result.rollout.previousContainerRetirement).toBe("deferred");
+    expect(events.at(-1)).toBe(`disconnect ${PREVIOUS}`);
+    expect(answering()).toEqual([CANDIDATE]);
+  });
+
+  test("keeps reporting the container name when the control plane sends no hostname", async () => {
+    const { docker, dependencies, payload } = createRollout();
+
+    const result = await deployAppImageWithDependencies(
+      dependencies,
+      docker as never,
+      runtimeConfig,
+      { ...payload, privateHostname: undefined }
+    );
+
+    expect(docker.connectNetworkWithAliases).not.toHaveBeenCalled();
+    expect(result.internalHost).toBe(CANDIDATE);
+  });
+
+  test("refuses a hostname that could shadow another name before touching anything", async () => {
+    const { docker, dependencies, payload } = createRollout();
+
+    await expect(
+      deployAppImageWithDependencies(dependencies, docker as never, runtimeConfig, {
+        ...payload,
+        privateHostname: "nouva-postgres-abcdef123456",
+      })
+    ).rejects.toThrow("not a valid private hostname");
+
+    expect(docker.ensureContainer).not.toHaveBeenCalled();
+  });
+});

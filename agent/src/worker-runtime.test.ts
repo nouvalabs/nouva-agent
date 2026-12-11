@@ -2817,3 +2817,246 @@ describe("scheduled worker job receipts", () => {
     });
   });
 });
+
+describe("worker private hostname (#527)", () => {
+  const PRIVATE_HOSTNAME = "queue-consumer.k3j4h5g6.internal";
+  const projectNetwork = buildWorkerContainerSpec({
+    environment,
+    payload: workerPayload,
+    image: workerImage,
+    replicaIndex: 0,
+  }).projectNetwork;
+
+  type Endpoint = { IPAddress: string; Aliases: string[] | null };
+
+  /**
+   * The runtime fake with the project network added: a container joins it, without aliases, when it
+   * is created, and the reconnects that give it the private hostname are recorded among the events.
+   */
+  function createNetworkedRuntime() {
+    const fake = createRuntimeDocker();
+    // `null` is a container taken off the network; a container not listed has not been seen yet.
+    const endpoints = new Map<string, Endpoint | null>();
+    const crashOnReconnect = new Set<string>();
+    let nextAddress = 2;
+    const endpointOf = (name: string) => {
+      if (!endpoints.has(name)) {
+        endpoints.set(name, { IPAddress: `172.20.0.${nextAddress++}`, Aliases: null });
+      }
+      return endpoints.get(name) ?? null;
+    };
+    const find = (identifier: string) =>
+      fake.containers.get(identifier) ??
+      [...fake.containers.values()].find((container) => container.Id === identifier) ??
+      null;
+    fake.docker.inspectContainer.mockImplementation(async (identifier: string) => {
+      const container = find(identifier);
+      if (!container) return null;
+      const endpoint = endpointOf(container.Name);
+      return {
+        ...container,
+        NetworkSettings: {
+          Networks: endpoint ? { [projectNetwork]: structuredClone(endpoint) } : {},
+        },
+      };
+    });
+    const docker = {
+      ...fake.docker,
+      disconnectNetwork: mock(async (_network: string, identifier: string) => {
+        const container = find(identifier);
+        if (container) endpoints.set(container.Name, null);
+      }),
+      connectNetworkWithAliases: mock(
+        async (_network: string, identifier: string, aliases: readonly string[]) => {
+          const container = find(identifier);
+          if (!container) throw new Error(`Missing ${identifier}`);
+          fake.events.push(`alias ${container.Name}`);
+          endpoints.set(container.Name, {
+            IPAddress: `172.20.0.${nextAddress++}`,
+            Aliases: [...aliases],
+          });
+          if (crashOnReconnect.has(container.Name)) {
+            // A process that cannot cope with its connections being reset.
+            container.State = { Running: false, Status: "exited", ExitCode: 1 };
+          }
+        }
+      ),
+      connectNetwork: mock(async (_network: string, identifier: string) => {
+        const container = find(identifier);
+        if (container) {
+          endpoints.set(container.Name, { IPAddress: `172.20.0.${nextAddress++}`, Aliases: null });
+        }
+      }),
+    };
+    /** The containers that answer at the private hostname right now. */
+    const answering = () =>
+      [...fake.containers.values()]
+        .filter(
+          (container) =>
+            container.State?.Running === true &&
+            endpoints.get(container.Name)?.Aliases?.includes(PRIVATE_HOSTNAME) === true
+        )
+        .map((container) => container.Name)
+        .sort();
+    return { ...fake, docker, answering, crashOnReconnect };
+  }
+
+  function release(
+    deploymentId: string,
+    overrides: Partial<WorkerDeployOnlyPayload> = {}
+  ): WorkerDeployOnlyPayload {
+    return {
+      ...workerPayload,
+      deploymentId,
+      imageUrl: `registry.example/nouva-worker:${deploymentId}`,
+      healthCheckCommand: "true",
+      shutdownPolicy: { signal: "SIGTERM", gracePeriodSeconds: 30, rolloutPolicy: "overlap" },
+      privateHostname: PRIVATE_HOSTNAME,
+      ...overrides,
+    };
+  }
+
+  const replica = (deploymentId: string, index: number) =>
+    buildWorkerReplicaContainerName("svc_1", deploymentId, index);
+
+  test("answers at every new replica once all of them are ready, and at the old ones until they retire", async () => {
+    const fake = createNetworkedRuntime();
+    await deployWorkerRuntime(
+      fake.docker as never,
+      environment,
+      release("dep_old", { replicaCount: 2 }),
+      {
+        clock: fake.clock,
+      }
+    );
+    expect(fake.answering()).toEqual([replica("dep_old", 0), replica("dep_old", 1)]);
+    fake.events.length = 0;
+
+    const result = await deployWorkerRuntime(
+      fake.docker as never,
+      environment,
+      release("dep_new", { replicaCount: 2 }),
+      { clock: fake.clock }
+    );
+
+    expect(fake.events.slice(0, 4)).toEqual([
+      `start ${replica("dep_new", 0)}`,
+      `start ${replica("dep_new", 1)}`,
+      `alias ${replica("dep_new", 0)}`,
+      `alias ${replica("dep_new", 1)}`,
+    ]);
+    expect(fake.events.slice(4).every((event) => !event.startsWith("alias"))).toBe(true);
+    expect(fake.answering()).toEqual([replica("dep_new", 0), replica("dep_new", 1)]);
+    expect(result.internalHost).toBe(PRIVATE_HOSTNAME);
+  });
+
+  test("never answers at a replica that fails readiness, and keeps answering at the live ones", async () => {
+    const fake = createNetworkedRuntime();
+    await deployWorkerRuntime(fake.docker as never, environment, release("dep_old"), {
+      clock: fake.clock,
+    });
+    fake.docker.ensureContainer.mockImplementation(async (spec: DockerContainerSpec) => {
+      fake.containers.set(spec.name, {
+        Id: `ctr_${spec.name}`,
+        Name: spec.name,
+        Config: { Image: spec.image, Labels: spec.labels },
+        State: { Running: true, Status: "running", Health: { Status: "unhealthy" } },
+      });
+      return `ctr_${spec.name}`;
+    });
+
+    await expect(
+      deployWorkerRuntime(fake.docker as never, environment, release("dep_new"), {
+        clock: fake.clock,
+      })
+    ).rejects.toBeInstanceOf(WorkerRolloutError);
+
+    expect(fake.docker.connectNetworkWithAliases).toHaveBeenCalledTimes(1);
+    expect(fake.answering()).toEqual([replica("dep_old", 0)]);
+  });
+
+  test("fails the rollout when a new replica does not survive the reconnect", async () => {
+    const fake = createNetworkedRuntime();
+    await deployWorkerRuntime(fake.docker as never, environment, release("dep_old"), {
+      clock: fake.clock,
+    });
+    fake.crashOnReconnect.add(replica("dep_new", 0));
+
+    await expect(
+      deployWorkerRuntime(fake.docker as never, environment, release("dep_new"), {
+        clock: fake.clock,
+      })
+    ).rejects.toBeInstanceOf(WorkerRolloutError);
+
+    expect(fake.answering()).toEqual([replica("dep_old", 0)]);
+  });
+
+  test("a no-overlap rollout answers only at the new version", async () => {
+    const noOverlap = {
+      shutdownPolicy: { signal: "SIGTERM", gracePeriodSeconds: 30, rolloutPolicy: "no_overlap" },
+    } as const;
+    const fake = createNetworkedRuntime();
+    await deployWorkerRuntime(fake.docker as never, environment, release("dep_old", noOverlap), {
+      clock: fake.clock,
+    });
+
+    await deployWorkerRuntime(fake.docker as never, environment, release("dep_new", noOverlap), {
+      clock: fake.clock,
+    });
+
+    expect(fake.answering()).toEqual([replica("dep_new", 0)]);
+  });
+
+  test("a scale-up gives the address to the new replica and leaves the kept one connected", async () => {
+    const fake = createNetworkedRuntime();
+    await deployWorkerRuntime(fake.docker as never, environment, release("dep_1"), {
+      clock: fake.clock,
+    });
+
+    await deployWorkerRuntime(
+      fake.docker as never,
+      environment,
+      release("dep_1", { replicaCount: 2 }),
+      {
+        clock: fake.clock,
+      }
+    );
+
+    expect(fake.answering()).toEqual([replica("dep_1", 0), replica("dep_1", 1)]);
+    expect(fake.docker.disconnectNetwork.mock.calls.map(([, name]) => name)).toEqual([
+      replica("dep_1", 0),
+      replica("dep_1", 1),
+    ]);
+  });
+
+  test("a worker scaled to zero keeps its address, which answers nowhere", async () => {
+    const fake = createNetworkedRuntime();
+    await deployWorkerRuntime(fake.docker as never, environment, release("dep_1"), {
+      clock: fake.clock,
+    });
+
+    const result = await deployWorkerRuntime(
+      fake.docker as never,
+      environment,
+      release("dep_1", { replicaCount: 0 }),
+      { clock: fake.clock }
+    );
+
+    expect(result.internalHost).toBe(PRIVATE_HOSTNAME);
+    expect(fake.answering()).toEqual([]);
+  });
+
+  test("reports no address when the control plane sends none", async () => {
+    const fake = createNetworkedRuntime();
+
+    const result = await deployWorkerRuntime(
+      fake.docker as never,
+      environment,
+      release("dep_1", { privateHostname: undefined }),
+      { clock: fake.clock }
+    );
+
+    expect(result).not.toHaveProperty("internalHost");
+    expect(fake.docker.connectNetworkWithAliases).not.toHaveBeenCalled();
+  });
+});

@@ -4,6 +4,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { isBuildSecretId } from "@repo/runtime/build-secrets";
+import { readStaticResponseHeaders } from "@repo/runtime/static-response-headers";
 import { type BuildLogEmitter, buildProgressEntry, streamCommand } from "./build-logs.js";
 import type { DockerApiClient } from "./docker-api.js";
 import type {
@@ -17,6 +19,11 @@ import type {
   ServiceResourceLimits,
 } from "./protocol.js";
 import { createBuildLogRedactor, redactSensitiveText } from "./security.js";
+import {
+  renderStaticSiteNginxConfig,
+  STATIC_SITE_ROOT,
+  type StaticSiteServing,
+} from "./static-site.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -77,6 +84,11 @@ interface StrategyBuildResult {
 interface BuildctlImageBuildOptions {
   buildkitAddress: string;
   buildArgs?: Record<string, string>;
+  /**
+   * Variables in the buildctl process environment that the build may mount as secrets, each under
+   * its own name. Only names travel in argv; buildctl reads the values from its environment.
+   */
+  secretEnvKeys?: readonly string[];
   contextDir: string;
   dockerfileDir: string;
   dockerfileName: string;
@@ -323,6 +335,8 @@ export function normalizeAppBuildSettings(
             DEFAULT_STATIC_PUBLISH_DIRECTORY
           ),
           spaFallback: config.spaFallback ?? false,
+          // Refused here, before anything is built, rather than rendered into the server config.
+          responseHeaders: readStaticResponseHeaders(config.responseHeaders),
         },
       };
     }
@@ -586,10 +600,28 @@ export function buildRailpackBuildctlArgs(options: {
     "platform=linux/amd64",
   ];
 
-  for (const key of options.envVarKeys ?? []) {
+  for (const key of (options.envVarKeys ?? []).filter(isBuildSecretId)) {
     args.push("--secret", `id=${key},env=${key}`);
   }
 
+  return args;
+}
+
+/**
+ * The plan names each variable passed here as a build secret, so it takes the same names
+ * `buildRailpackBuildctlArgs` supplies as secrets and never mounts one buildctl does not provide.
+ */
+export function buildRailpackPrepareArgs(options: {
+  planFile: string;
+  infoFile: string;
+  envVarKeys: readonly string[];
+  buildRootDir: string;
+}): string[] {
+  const args = ["prepare", "--plan-out", options.planFile, "--info-out", options.infoFile];
+  for (const key of options.envVarKeys.filter(isBuildSecretId)) {
+    args.push("--env", `${key}=\${${key}}`);
+  }
+  args.push(options.buildRootDir);
   return args;
 }
 
@@ -617,6 +649,10 @@ export function buildDockerfileBuildctlArgs(options: BuildctlImageBuildOptions):
 
   for (const key of Object.keys(options.buildArgs ?? {}).sort()) {
     args.push("--opt", `build-arg:${key}=${options.buildArgs![key]}`);
+  }
+
+  for (const key of [...(options.secretEnvKeys ?? [])].filter(isBuildSecretId).sort()) {
+    args.push("--secret", `id=${key},env=${key}`);
   }
 
   if (options.targetStage) {
@@ -680,11 +716,12 @@ async function prepareRailpackPlan(
 
   // Both files are written outside the build context: the plan names every env var as a build
   // secret and railpack copies the context wholesale into the image.
-  const prepareArgs = ["prepare", "--plan-out", planFile, "--info-out", infoFile];
-  for (const key of Object.keys(envVars)) {
-    prepareArgs.push("--env", `${key}=\${${key}}`);
-  }
-  prepareArgs.push(buildRootDir);
+  const prepareArgs = buildRailpackPrepareArgs({
+    planFile,
+    infoFile,
+    envVarKeys: Object.keys(envVars),
+    buildRootDir,
+  });
 
   onBuildLog?.(buildProgressEntry("analyzing", "Analyzing the repository", 20));
   await runStreamedBuildCommand({
@@ -849,6 +886,7 @@ async function buildDockerfileApplication(options: {
     {
       buildkitAddress: options.buildkitAddress,
       buildArgs: options.envVars,
+      secretEnvKeys: Object.keys(options.envVars),
       contextDir,
       dockerfileDir: path.dirname(dockerfileAbsolutePath),
       dockerfileName: path.basename(dockerfileAbsolutePath),
@@ -879,45 +917,33 @@ function resolveContainerPublishDirectory(publishDirectory: string): string {
   return path.posix.join("/app", normalized);
 }
 
-export function buildStaticNginxConfig(spaFallback: boolean): string {
-  const fallback = spaFallback ? "/index.html" : "=404";
-
-  return [
-    "server {",
-    "  listen 80;",
-    "  server_name _;",
-    "  root /usr/share/nginx/html;",
-    "  index index.html;",
-    "  location / {",
-    `    try_files $uri $uri/ ${fallback};`,
-    "  }",
-    "}",
-    "",
-  ].join("\n");
-}
-
+/** Expects `nginx.conf`, from `renderStaticSiteNginxConfig`, beside it in the build context. */
 export function buildStaticRuntimeDockerfile(options: {
   intermediateImageUrl?: string;
   publishDirectoryInContext?: string;
   publishDirectoryInImage?: string;
-  spaFallback: boolean;
 }): string {
   const copyInstruction =
     options.intermediateImageUrl && options.publishDirectoryInImage
-      ? `COPY --from=${options.intermediateImageUrl} ${options.publishDirectoryInImage}/ /usr/share/nginx/html/`
+      ? `COPY --from=${options.intermediateImageUrl} ${options.publishDirectoryInImage}/ ${STATIC_SITE_ROOT}/`
       : options.publishDirectoryInContext
-        ? `COPY ${options.publishDirectoryInContext}/ /usr/share/nginx/html/`
+        ? `COPY ${options.publishDirectoryInContext}/ ${STATIC_SITE_ROOT}/`
         : null;
 
   if (!copyInstruction) {
     throw new Error("Static runtime Dockerfile requires an image source or build-context source");
   }
 
-  const lines = ["FROM nginx:1.27-alpine", copyInstruction, "EXPOSE 80"];
-
-  if (options.spaFallback) {
-    lines.splice(2, 0, "COPY nginx.conf /etc/nginx/conf.d/default.conf");
-  }
+  // The generated config replaces the image's default one with or without the SPA fallback, so
+  // compression, cache headers and the dotfile rule never depend on that setting. Testing it here
+  // turns a config nginx refuses into a failed build, instead of a release that crash-loops.
+  const lines = [
+    "FROM nginx:1.27-alpine",
+    copyInstruction,
+    "COPY nginx.conf /etc/nginx/conf.d/default.conf",
+    "RUN nginx -t",
+    "EXPOSE 80",
+  ];
 
   return `${lines.join("\n")}\n`;
 }
@@ -927,7 +953,7 @@ async function buildStaticApplication(options: {
   tempRoot: string;
   buildRootDir: string;
   publishDirectory: string;
-  spaFallback: boolean;
+  serving: StaticSiteServing;
   envVars: Record<string, string>;
   buildkitAddress: string;
   deploymentId: string;
@@ -969,7 +995,6 @@ async function buildStaticApplication(options: {
           "static-export",
           publishDirectoryInImage.replace(/^\/+/, "")
         ),
-        spaFallback: options.spaFallback,
       }),
       "utf8"
     );
@@ -1004,7 +1029,6 @@ async function buildStaticApplication(options: {
       buildStaticRuntimeDockerfile({
         intermediateImageUrl,
         publishDirectoryInImage,
-        spaFallback: options.spaFallback,
       }),
       "utf8"
     );
@@ -1012,7 +1036,7 @@ async function buildStaticApplication(options: {
 
   await writeFile(
     path.join(runtimeDir, "nginx.conf"),
-    buildStaticNginxConfig(options.spaFallback),
+    renderStaticSiteNginxConfig(options.serving),
     "utf8"
   );
 
@@ -1126,7 +1150,10 @@ export async function buildApp(options: BuildAppOptions): Promise<BuildAppResult
           tempRoot,
           buildRootDir,
           publishDirectory: config.publishDirectory,
-          spaFallback: config.spaFallback,
+          serving: {
+            spaFallback: config.spaFallback,
+            responseHeaders: config.responseHeaders ?? [],
+          },
           envVars: options.envVars,
           buildkitAddress: options.buildkitAddress,
           deploymentId: options.deploymentId,

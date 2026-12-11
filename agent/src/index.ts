@@ -20,6 +20,7 @@ import {
   collectAgentWorkPayloadOperationalValues,
   maskAgentResultDescriptiveFields,
 } from "@repo/runtime/logging";
+import { parseDomainPathRoutes } from "@repo/runtime/path-routes";
 import {
   decideVerificationConsequence,
   type ReleaseJobClaimRequest,
@@ -29,6 +30,7 @@ import {
 import { calculateBuildReserve } from "@repo/runtime/server-capacity";
 import { sanitizeWorkerRolloutShutdownFields } from "@repo/runtime/worker-shutdown";
 import agentPackageJson from "../package.json" with { type: "json" };
+import { createAdoptedTraefikConfig } from "./adopted-traefik-config.js";
 import { sendAgentHeartbeat } from "./agent-heartbeat.js";
 import {
   type AgentTerminalReport,
@@ -86,6 +88,7 @@ import {
 import { ensureHostKernelSettings, HOST_INOTIFY_MAX_USER_WATCHES } from "./host-tuning.js";
 import { separatePgBackrestCredentials } from "./pgbackrest-credentials.js";
 import { collectPostgresObservabilitySamples } from "./postgres-observability.js";
+import { attachPrivateAddress, readPrivateHostname } from "./private-address.js";
 import {
   type AgentBuildLogsRequest,
   type AgentBuildLogsResponse,
@@ -172,10 +175,12 @@ import {
   collectTraefikValidationChecks,
   DEFAULT_TRAEFIK_IMAGE,
   deleteLocalTraefikRoute,
+  deleteTraefikPathRouteFile,
   ensureTraefikRuntime,
   TRAEFIK_CANDIDATE_CONTAINER_NAME,
   type TraefikRuntimeInput,
   writeLocalTraefikRoute,
+  writeTraefikPathRouteFile,
 } from "./traefik-runtime.js";
 import {
   type AgentUpdateCompletionDelivery,
@@ -227,6 +232,7 @@ const TRAEFIK_CONTAINER_NAME = process.env.NOUVA_AGENT_TRAEFIK_CONTAINER || "nou
 const TRAEFIK_IMAGE = process.env.NOUVA_AGENT_TRAEFIK_IMAGE || DEFAULT_TRAEFIK_IMAGE;
 const TRAEFIK_PATHS = buildTraefikRuntimePaths(DATA_DIR);
 const traefikRuntimeTasks = createSerializedTaskRunner();
+const adoptedTraefikConfig = createAdoptedTraefikConfig();
 const ALLOY_PATHS = getAlloyRuntimePaths(DATA_DIR);
 // Each build allocates its own loopback port for its own daemon, so there is no fixed BuildKit
 // address any more; this is only the fallback when a scoped address cannot be parsed.
@@ -261,6 +267,21 @@ function ensureTraefikRuntimeSerialized(
 ): Promise<void> {
   return traefikRuntimeTasks.run(() => ensureTraefikRuntime(docker, input));
 }
+
+/**
+ * Reconciles Traefik for a work item or a validation snapshot, whose config can come from a lease
+ * older than the last heartbeat. The static settings are read when the task runs, not when it is
+ * queued, so a heartbeat that adopted newer settings while this waited still wins.
+ */
+function ensureAdoptedTraefikRuntime(
+  docker: DockerApiClient,
+  leasedConfig: AgentRuntimeConfig
+): Promise<void> {
+  return traefikRuntimeTasks.run(() =>
+    ensureTraefikRuntime(docker, getTraefikRuntimeInput(adoptedTraefikConfig.forWork(leasedConfig)))
+  );
+}
+
 export function resolveReportedAgentVersion(packageVersion: string): string {
   const trimmedPackageVersion = packageVersion.trim();
   if (!trimmedPackageVersion) {
@@ -1314,7 +1335,7 @@ async function collectValidationSnapshot(
 
     let traefikBootstrapError: Error | null = null;
     try {
-      await ensureTraefikRuntimeSerialized(docker, getTraefikRuntimeInput(config));
+      await ensureAdoptedTraefikRuntime(docker, config);
     } catch (error) {
       traefikBootstrapError =
         error instanceof Error ? error : new Error("Failed to reconcile Traefik");
@@ -1323,7 +1344,7 @@ async function collectValidationSnapshot(
     checks.push(
       ...(await collectTraefikValidationChecks(
         docker,
-        getTraefikRuntimeInput(config),
+        getTraefikRuntimeInput(adoptedTraefikConfig.forWork(config)),
         undefined,
         traefikBootstrapError
       ))
@@ -2301,8 +2322,10 @@ async function sendHeartbeat(
     {
       collectSnapshot: (currentConfig) =>
         collectValidationSnapshot(docker, currentConfig, credentials),
-      reconcileTraefik: (nextConfig) =>
-        ensureTraefikRuntimeSerialized(docker, getTraefikRuntimeInput(nextConfig)),
+      reconcileTraefik: (nextConfig) => {
+        adoptedTraefikConfig.adopt(nextConfig);
+        return ensureTraefikRuntimeSerialized(docker, getTraefikRuntimeInput(nextConfig));
+      },
       request: (snapshot, requestSignal) => {
         return fetch(`${API_URL}/api/agent/heartbeat`, {
           method: "POST",
@@ -2597,6 +2620,7 @@ function getTraefikRuntimeInput(config: AgentRuntimeConfig): TraefikRuntimeInput
     image: TRAEFIK_IMAGE,
     acmeEmail: process.env.NOUVA_AGENT_TRAEFIK_ACME_EMAIL ?? null,
     trustedForwardedPeers: config.trustedForwardedPeers,
+    proxyReadTimeoutSeconds: config.proxyReadTimeoutSeconds,
   };
 }
 
@@ -3137,7 +3161,7 @@ async function ensureBaseRuntime(
   docker: DockerApiClient,
   config: AgentRuntimeConfig
 ): Promise<void> {
-  await ensureTraefikRuntimeSerialized(docker, getTraefikRuntimeInput(config));
+  await ensureAdoptedTraefikRuntime(docker, config);
   await ensureBuildkitImage(docker);
   if (config.imageStoreMode === "local-registry") {
     await ensureLocalRegistryRuntime(docker, config);
@@ -3521,6 +3545,28 @@ async function previousAppRuntimeCanServe(
   }
 }
 
+/**
+ * A previous release whose retirement Docker failed may still be running, and it still answers at
+ * the service's private hostname. Taking it off the project network stops that; traffic has already
+ * left it. Best effort, like the retirement it follows.
+ */
+async function detachDeferredPreviousRelease(
+  docker: Pick<DockerApiClient, "disconnectNetwork">,
+  projectNetwork: string,
+  previousContainer: string
+): Promise<void> {
+  try {
+    await docker.disconnectNetwork(projectNetwork, previousContainer, true);
+  } catch (error) {
+    // The completion already warns that the previous container was left behind; this log says it
+    // may still answer at the private hostname until it is cleaned up.
+    console.warn(
+      `[nouva-agent] could not take retired container ${previousContainer} off ${projectNetwork}`,
+      error instanceof Error ? error.message : error
+    );
+  }
+}
+
 /** Points the service's route at `serviceUrl`; whether Traefik confirmed it serves from there. */
 async function moveAppTraffic(
   dependencies: Pick<DeployAppImageDependencies, "fetchImpl" | "writeLocalTraefikRoute">,
@@ -3683,6 +3729,7 @@ export async function deployAppImageWithDependencies(
   payload: DeployAppImageInput,
   releasePhases?: ReleasePhaseRunner
 ) {
+  const privateHostname = readPrivateHostname(payload.privateHostname);
   await dependencies.ensureBaseRuntime(docker, config);
 
   const projectNetwork = buildProjectNetwork(payload.projectId);
@@ -4028,6 +4075,20 @@ export async function deployAppImageWithDependencies(
   const candidateServiceUrl = `http://${containerName}:${appPort}`;
   let trafficReturnedToPrevious = false;
   try {
+    if (privateHostname) {
+      // Private traffic moves with public traffic, once the candidate has passed readiness. Any
+      // failure from here on removes the candidate, and the alias goes with it.
+      const attachment = await attachPrivateAddress(docker, {
+        networkName: projectNetwork,
+        containerName,
+        hostname: privateHostname,
+      });
+      if (attachment === "reconnected") {
+        // The reconnect reset the candidate's open connections. One that does not survive that
+        // fails here, while the previous release still has all the traffic.
+        await waitForAppCandidateReadiness(dependencies, docker, containerName, appPort, rollout);
+      }
+    }
     await dependencies.writeLocalTraefikRoute(
       TRAEFIK_PATHS,
       payload.serviceId,
@@ -4255,6 +4316,9 @@ export async function deployAppImageWithDependencies(
         previousQuiesceStop
       )
     : null;
+  if (privateHostname && previousContainer && previousContainerRetirement === "deferred") {
+    await detachDeferredPreviousRelease(docker, projectNetwork, previousContainer);
+  }
   if (payload.volume && snapshotName) {
     await deleteAppVolumeSnapshotBestEffort(docker, config, payload, snapshotName);
   }
@@ -4291,7 +4355,7 @@ export async function deployAppImageWithDependencies(
     detectedLanguage: payload.detectedLanguage ?? null,
     detectedFramework: payload.detectedFramework ?? null,
     languageVersion: payload.languageVersion ?? null,
-    internalHost: containerName,
+    internalHost: privateHostname ?? containerName,
     internalPort: appPort,
     externalHost: `${payload.subdomain}.${APP_DOMAIN}`,
     runtimeMetadata: {
@@ -6770,6 +6834,9 @@ export async function handleDeleteService(docker: DockerApiClient, payload: Remo
   }
 
   await deleteLocalTraefikRoute(TRAEFIK_PATHS, payload.serviceId);
+  // Left behind, the routers would keep sending a prefix of a hostname this service no longer
+  // owns to their targets, whoever is given the hostname next.
+  await deleteTraefikPathRouteFile(TRAEFIK_PATHS, payload.serviceId);
   return {
     runtimeInstance: {
       kind: payload.serviceType === "app" ? "app" : "database",
@@ -6797,8 +6864,15 @@ async function handleSyncRouting(
 ) {
   const runtimeMetadata = payload.runtimeMetadata ?? null;
   const containerName = runtimeMetadata?.containerName;
+  // Read before anything is written: a payload that cannot be rendered leaves every route as it was.
+  // Refusing the whole sync, host route included, rather than skipping one entry keeps a half-applied
+  // rule set off the proxy, and the API cannot produce a refused entry: custom domains pass
+  // `validateDomainFormat` and provided hostnames are slugs under the platform domain, both a subset
+  // of the hostnames accepted here, prefixes pass the same `parsePathPrefix`, and ids are generated.
+  const pathRoutes =
+    payload.pathRoutes === undefined ? undefined : parseDomainPathRoutes(payload.pathRoutes);
 
-  await ensureTraefikRuntimeSerialized(docker, getTraefikRuntimeInput(config));
+  await ensureAdoptedTraefikRuntime(docker, config);
 
   const internalPort =
     typeof runtimeMetadata?.internalPort === "number"
@@ -6829,6 +6903,9 @@ async function handleSyncRouting(
       },
       `http://${containerName}:${internalPort}`
     );
+  }
+  if (pathRoutes) {
+    await writeTraefikPathRouteFile(TRAEFIK_PATHS, payload.serviceId, pathRoutes);
   }
   return {
     runtimeMetadata: {
@@ -7425,6 +7502,7 @@ async function main() {
   }
 
   config = await sendHeartbeat(docker, credentials, config);
+  adoptedTraefikConfig.adopt(config);
   let postgresObservabilityLoopActive = false;
   let isShuttingDown = false;
   const volumeMetricsCollector = createVolumeMetricsCollector(async () => {
@@ -7520,6 +7598,7 @@ async function main() {
   const heartbeatLoop = createAgentHeartbeatLoop({
     runTick: async (signal) => {
       config = await sendHeartbeat(docker, credentials!, config, signal);
+      adoptedTraefikConfig.adopt(config);
       applyLoopIntervals(config);
     },
     nextDelayMs: () =>

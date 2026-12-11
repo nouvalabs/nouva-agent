@@ -5,10 +5,15 @@
   "private": true,
   "exports": {
     "./agent-metrics": "./src/agent-metrics.ts",
+    "./build-secrets": "./src/build-secrets.ts",
     "./external-backup-import": "./src/external-backup-import.ts",
     "./logging": "./src/logging.ts",
+    "./path-routes": "./src/path-routes.ts",
+    "./proxy-read-timeout": "./src/proxy-read-timeout.ts",
     "./release-phases": "./src/release-phases.ts",
     "./server-capacity": "./src/server-capacity.ts",
+    "./service-private-address": "./src/service-private-address.ts",
+    "./static-response-headers": "./src/static-response-headers.ts",
     "./worker-shutdown": "./src/worker-shutdown.ts"
   }
 }

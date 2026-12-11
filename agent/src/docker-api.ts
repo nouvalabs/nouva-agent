@@ -96,6 +96,7 @@ export interface DockerContainerInspection {
       string,
       {
         IPAddress?: string;
+        Aliases?: string[] | null;
       }
     >;
   };
@@ -1006,6 +1007,24 @@ export class DockerApiClient {
         throw error;
       }
     }
+  }
+
+  /**
+   * Connects a container to a network under the given aliases, at whatever address Docker assigns.
+   * There is deliberately no way to ask for a fixed address: Docker stores it on the container, and
+   * a later start fails with "Address already in use" once another container has taken it. Unlike
+   * `connectNetwork` it reports every refusal, "already connected" included: the caller needs to
+   * know the aliases were actually applied.
+   */
+  async connectNetworkWithAliases(
+    network: string,
+    container: string,
+    aliases: readonly string[]
+  ): Promise<void> {
+    await this.request("POST", `/networks/${encodeURIComponent(network)}/connect`, {
+      Container: container,
+      EndpointConfig: { Aliases: [...aliases] },
+    });
   }
 
   async disconnectNetwork(network: string, container: string, force = false): Promise<void> {
