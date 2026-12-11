@@ -7619,3 +7619,485 @@ describe("external backup import", () => {
     });
   });
 });
+
+describe("Redis persistence modes and service-image verification (#529)", () => {
+  const redisProvisionPayload: DatabaseProvisionPayload = {
+    projectId: "proj_1",
+    serviceId: "svc_redis_1",
+    redactionContextVersion: "hmac-sha256:redaction-context:v1:database",
+    serviceName: "redis-cache",
+    variant: "redis",
+    environmentId: "env_1",
+    volumeId: "vol_redis_1",
+    volumeName: "nouva-vol-vol_redis_1",
+    mountPath: "/data",
+    imageUrl: "redis:8",
+    envVars: {},
+    containerArgs: [
+      "redis-server",
+      "--requirepass",
+      "redis-secret",
+      "--appendonly",
+      "yes",
+      "--appendfsync",
+      "everysec",
+    ],
+    dataPath: "/data",
+    internalPort: 6379,
+    externalHost: null,
+    externalPort: null,
+    publicAccessEnabled: false,
+    resourceLimits,
+    runtimeMetadata: null,
+    credentials: { password: "redis-secret" },
+    redisPersistenceMode: "append_only",
+  };
+  const redisContainerName = "nouva-redis-svc_redis_1";
+  const inspectTask = "nouva-redis-inspect-svc_redis_1";
+  const convertTask = "nouva-redis-convert-svc_redis_1";
+
+  /**
+   * A host with an optional previous Redis container. Task containers are named after themselves
+   * so each one's logs can be scripted, and every Docker call that matters lands on one timeline.
+   */
+  function createRedisHost(options: {
+    volume: { rdb: boolean; aof: boolean; marker: boolean };
+    previousRunning?: boolean;
+    failingTask?: string;
+  }) {
+    const docker = createDockerMock();
+    const events: string[] = [];
+    let previousStopped = false;
+    let replaced = false;
+    docker.pullImage.mockImplementation(async (image: string) => {
+      events.push(`pull:${image}`);
+    });
+    docker.stopContainer.mockImplementation(async (id: string) => {
+      events.push(`stop:${id}`);
+      previousStopped = true;
+    });
+    docker.startContainer.mockImplementation(async (id: string) => {
+      // Task containers are started by name; only the service container's restart is lifecycle.
+      if (id.startsWith("ctr_")) {
+        events.push(`start:${id}`);
+      }
+    });
+    docker.ensureContainer.mockImplementation(async (spec: DockerContainerSpec) => {
+      events.push(`ensure:${spec.name}`);
+      replaced = true;
+      return "ctr_new";
+    });
+    docker.createContainer.mockImplementation(async (spec: DockerContainerSpec) => {
+      events.push(`task:${spec.name}`);
+      return spec.name;
+    });
+    docker.waitContainer.mockImplementation(async (id: string) =>
+      id === options.failingTask ? 1 : 0
+    );
+    docker.containerLogs.mockImplementation(async (id: string) =>
+      id === inspectTask
+        ? [
+            `NOUVA_REDIS_HAS_RDB:${options.volume.rdb ? 1 : 0}`,
+            `NOUVA_REDIS_HAS_AOF:${options.volume.aof ? 1 : 0}`,
+            `NOUVA_REDIS_HAS_MARKER:${options.volume.marker ? 1 : 0}`,
+            "NOUVA_REDIS_AOF_NEWER_THAN_RDB:0",
+          ].join("\n")
+        : id === options.failingTask
+          ? "The scratch Redis server exited before it loaded the data set"
+          : ""
+    );
+    docker.inspectContainer.mockImplementation(async (nameOrId: string) => {
+      if (
+        nameOrId !== redisContainerName &&
+        nameOrId !== "ctr_previous" &&
+        nameOrId !== "ctr_new"
+      ) {
+        return null;
+      }
+      if (replaced) {
+        return {
+          Id: "ctr_new",
+          Name: `/${redisContainerName}`,
+          RestartCount: 0,
+          State: { Running: true, Status: "running", ExitCode: 0, OOMKilled: false },
+        };
+      }
+      if (options.previousRunning === undefined) {
+        return null;
+      }
+      return {
+        Id: "ctr_previous",
+        Name: `/${redisContainerName}`,
+        State: previousStopped
+          ? { Running: false, Status: "exited", ExitCode: 0 }
+          : { Running: options.previousRunning, Status: "running", ExitCode: 0 },
+        HostConfig: { Memory: 256 * 1024 * 1024 },
+      };
+    });
+    return { docker, events };
+  }
+
+  function lifecycle(events: string[]): string[] {
+    return events.filter((event) => !event.startsWith("task:nouva-db-ready-"));
+  }
+
+  test("pulls, stops, inspects and converts before the container is created", async () => {
+    const { docker, events } = createRedisHost({
+      volume: { rdb: true, aof: false, marker: false },
+      previousRunning: true,
+    });
+
+    await handleDatabaseProvision(docker as never, runtimeConfig, redisProvisionPayload);
+
+    expect(lifecycle(events)).toEqual([
+      "pull:redis:8",
+      "stop:ctr_previous",
+      `task:${inspectTask}`,
+      `task:${convertTask}`,
+      `ensure:${redisContainerName}`,
+    ]);
+    expect(docker.stopContainer).toHaveBeenCalledWith("ctr_previous", 60, 90_000);
+    // A conversion task an earlier agent left running is removed before anything else happens.
+    expect(docker.removeContainer.mock.calls[0]).toEqual([convertTask, true]);
+    const conversion = docker.createContainer.mock.calls
+      .map((call) => call[0] as DockerContainerSpec)
+      .find((spec) => spec.name === convertTask);
+    expect(conversion).toEqual(
+      expect.objectContaining({
+        image: "redis:8",
+        entrypoint: ["sh", "-c"],
+        env: ["NOUVA_DATA_PATH=/data"],
+        hostConfig: expect.objectContaining({
+          NetworkMode: "none",
+          Mounts: [expect.objectContaining({ Source: "nouva-vol-vol_redis_1", Target: "/data" })],
+          NanoCpus: 1_500_000_000,
+          Memory: 2 * 1024 * 1024 * 1024,
+        }),
+      })
+    );
+    expect(conversion?.cmd?.[0]).toContain("CONFIG SET appendonly yes");
+    const [spec, , ensureOptions] = docker.ensureContainer.mock.calls[0] as unknown as [
+      DockerContainerSpec,
+      boolean,
+      { pull?: boolean },
+    ];
+    expect(spec.stopTimeoutSeconds).toBe(90);
+    expect(ensureOptions.pull).toBe(false);
+  });
+
+  test("runs only the inspection for a snapshot database with nothing to convert", async () => {
+    const { docker, events } = createRedisHost({
+      volume: { rdb: true, aof: false, marker: false },
+    });
+
+    await handleDatabaseProvision(docker as never, runtimeConfig, {
+      ...redisProvisionPayload,
+      redisPersistenceMode: "snapshot",
+    });
+
+    expect(lifecycle(events)).toEqual([
+      "pull:redis:8",
+      `task:${inspectTask}`,
+      `ensure:${redisContainerName}`,
+    ]);
+  });
+
+  test("marks an empty volume as append-only and creates the container", async () => {
+    const { docker, events } = createRedisHost({
+      volume: { rdb: false, aof: false, marker: false },
+    });
+
+    await handleDatabaseProvision(docker as never, runtimeConfig, redisProvisionPayload);
+
+    expect(lifecycle(events)).toEqual([
+      "pull:redis:8",
+      `task:${inspectTask}`,
+      `task:${convertTask}`,
+      `ensure:${redisContainerName}`,
+    ]);
+    const conversion = docker.createContainer.mock.calls
+      .map((call) => call[0] as DockerContainerSpec)
+      .find((spec) => spec.name === convertTask);
+    expect(conversion?.cmd?.[0]).toContain('mv "$marker.tmp" "$marker"');
+  });
+
+  test("starts the old container again and creates nothing when the conversion fails", async () => {
+    const { docker, events } = createRedisHost({
+      volume: { rdb: true, aof: false, marker: false },
+      previousRunning: true,
+      failingTask: convertTask,
+    });
+
+    await expect(
+      handleDatabaseProvision(docker as never, runtimeConfig, redisProvisionPayload)
+    ).rejects.toThrow("exited before it loaded the data set");
+
+    // The volume is read back to tell a failure before the commit from one after it.
+    expect(lifecycle(events)).toEqual([
+      "pull:redis:8",
+      "stop:ctr_previous",
+      `task:${inspectTask}`,
+      `task:${convertTask}`,
+      `task:${inspectTask}`,
+      "start:ctr_previous",
+    ]);
+    expect(docker.ensureContainer).not.toHaveBeenCalled();
+  });
+
+  test("provisions exactly as before when the payload carries no persistence mode", async () => {
+    const { docker, events } = createRedisHost({
+      volume: { rdb: true, aof: false, marker: false },
+      previousRunning: true,
+    });
+    const { redisPersistenceMode: _mode, ...legacyPayload } = redisProvisionPayload;
+
+    await handleDatabaseProvision(docker as never, runtimeConfig, {
+      ...legacyPayload,
+      containerArgs: ["redis-server", "--requirepass", "redis-secret"],
+    });
+
+    expect(lifecycle(events)).toEqual([`ensure:${redisContainerName}`]);
+    expect(docker.stopContainer).not.toHaveBeenCalled();
+    const [spec, , ensureOptions] = docker.ensureContainer.mock.calls[0] as unknown as [
+      DockerContainerSpec,
+      boolean,
+      { pull?: boolean },
+    ];
+    expect(spec.stopTimeoutSeconds).toBeUndefined();
+    expect(ensureOptions).toEqual({ auth: undefined });
+  });
+
+  test("refuses a persistence mode it does not know before touching Docker", async () => {
+    const { docker, events } = createRedisHost({
+      volume: { rdb: true, aof: false, marker: false },
+    });
+
+    await expect(
+      handleDatabaseProvision(docker as never, runtimeConfig, {
+        ...redisProvisionPayload,
+        redisPersistenceMode: "always" as never,
+      })
+    ).rejects.toThrow("Invalid redisPersistenceMode");
+    expect(events).toEqual([]);
+  });
+
+  test("converts the new volume when a volume is attached", async () => {
+    const { docker, events } = createRedisHost({
+      volume: { rdb: true, aof: false, marker: false },
+    });
+
+    await handleApplyDatabaseVolume(docker as never, runtimeConfig, {
+      ...redisProvisionPayload,
+      runtimeMetadata: { containerName: redisContainerName },
+    });
+
+    expect(docker.removeContainer).toHaveBeenCalledWith(redisContainerName, true);
+    expect(lifecycle(events)).toEqual([
+      "pull:redis:8",
+      `task:${inspectTask}`,
+      `task:${convertTask}`,
+      `ensure:${redisContainerName}`,
+    ]);
+    const inspection = docker.createContainer.mock.calls
+      .map((call) => call[0] as DockerContainerSpec)
+      .find((spec) => spec.name === inspectTask);
+    expect(inspection?.hostConfig?.Mounts).toEqual([
+      expect.objectContaining({ Source: "nouva-vol-vol_redis_1" }),
+    ]);
+  });
+
+  test("marks a wiped append-only volume", async () => {
+    const { docker, events } = createRedisHost({
+      volume: { rdb: false, aof: false, marker: false },
+    });
+    let volumePresent = true;
+    docker.removeVolume.mockImplementation(async () => {
+      volumePresent = false;
+    });
+    docker.createVolume.mockImplementation(async () => {
+      volumePresent = true;
+    });
+    docker.inspectVolume.mockImplementation(async () =>
+      volumePresent ? { Name: "nouva-vol-vol_redis_1" } : null
+    );
+
+    await handleWipeVolume(docker as never, runtimeConfig, {
+      ...redisProvisionPayload,
+      runtimeMetadata: null,
+    });
+
+    expect(lifecycle(events)).toEqual([
+      "pull:redis:8",
+      `task:${inspectTask}`,
+      `task:${convertTask}`,
+      `ensure:${redisContainerName}`,
+    ]);
+  });
+
+  const verifiedSha256 = "d".repeat(64);
+
+  test("captures and verifies a Redis backup in the service image, then uploads the verified bytes", async () => {
+    const docker = createDockerMock();
+    docker.createContainer.mockImplementation(async (spec: DockerContainerSpec) => spec.name);
+    docker.containerLogs.mockImplementation(async (id: string) =>
+      id.startsWith("nouva-backup-capture-")
+        ? `NOUVA_SIZE_BYTES:42\nNOUVA_SHA256:${verifiedSha256}\nNOUVA_REDIS_SOURCE_MODE:mixed`
+        : `NOUVA_SHA256:${verifiedSha256}`
+    );
+    process.env.NOUVA_AGENT_IMAGE = "registry.nouva.sh/nouva/nouva-agent:v0.4.47";
+
+    const result = await handleCreateVolumeBackup(docker as never, runtimeConfig, {
+      ...snapshotBackupPayload,
+      imageUrl: "redis:8",
+    });
+
+    expect(docker.pullImage).toHaveBeenCalledWith("redis:8", undefined);
+    const [capture, upload] = docker.createContainer.mock.calls.map(
+      (call) => call[0] as DockerContainerSpec
+    );
+    expect(capture).toEqual(
+      expect.objectContaining({
+        image: "redis:8",
+        entrypoint: ["sh", "-c"],
+        env: expect.arrayContaining(["REDISCLI_AUTH=redis-secret"]),
+        hostConfig: expect.objectContaining({
+          NetworkMode: "container:nouva-redis-svc_redis_1",
+          Mounts: [
+            expect.objectContaining({
+              Source: "nouva-backup-stage-backup_redis",
+              Target: "/stage",
+            }),
+          ],
+        }),
+      })
+    );
+    const captureScript = capture?.cmd?.[0] ?? "";
+    expect(captureScript).toContain('redis-cli -h 127.0.0.1 --rdb "$work/dump.rdb"');
+    expect(captureScript).toContain('redis-check-rdb "$work/verify/dump.rdb"');
+    expect(captureScript).toContain('start_scratch_redis "$work/verify" --appendonly no');
+    expect(captureScript).not.toContain("BGREWRITEAOF");
+    // The copy that is loaded is extracted from the archive whose digest the upload must match.
+    expect(captureScript.indexOf('sha256=$(sha256sum "$archive"')).toBeLessThan(
+      captureScript.indexOf('tar -C "$work/verify" -xzf "$archive"')
+    );
+    expect(upload).toEqual(
+      expect.objectContaining({
+        image: "registry.nouva.sh/nouva/nouva-agent:v0.4.47",
+        env: expect.arrayContaining([`NOUVA_VERIFIED_SHA256=${verifiedSha256}`]),
+        hostConfig: expect.objectContaining({
+          Mounts: [expect.objectContaining({ Target: "/stage", ReadOnly: true })],
+        }),
+      })
+    );
+    expect(upload?.env).not.toContain("REDISCLI_AUTH=redis-secret");
+    expect(upload?.cmd?.[2]).toContain(
+      'test "$(sha256sum "$download" | cut -d " " -f 1)" = "$NOUVA_VERIFIED_SHA256"'
+    );
+    expect(upload?.cmd?.[2]).toContain('rclone deletefile "$remote"');
+    expect(docker.removeVolume).toHaveBeenLastCalledWith("nouva-backup-stage-backup_redis", true);
+    expect(result).toEqual(
+      expect.objectContaining({
+        sizeBytes: 42,
+        artifactSha256: verifiedSha256,
+        artifactFormat: "redis-rdb-tar-v1",
+        integrityProof: expect.objectContaining({ sourceMode: "mixed", redisCheckRdb: true }),
+      })
+    );
+  });
+
+  test("fails a Redis backup whose upload did not confirm the verified archive", async () => {
+    const docker = createDockerMock();
+    docker.createContainer.mockImplementation(async (spec: DockerContainerSpec) => spec.name);
+    docker.containerLogs.mockImplementation(async (id: string) =>
+      id.startsWith("nouva-backup-capture-")
+        ? `NOUVA_SIZE_BYTES:42\nNOUVA_SHA256:${verifiedSha256}\nNOUVA_REDIS_SOURCE_MODE:rdb`
+        : `NOUVA_SHA256:${"e".repeat(64)}`
+    );
+
+    await expect(
+      handleCreateVolumeBackup(docker as never, runtimeConfig, {
+        ...snapshotBackupPayload,
+        imageUrl: "redis:8",
+      })
+    ).rejects.toThrow("did not confirm the verified archive");
+    expect(docker.removeVolume).toHaveBeenLastCalledWith("nouva-backup-stage-backup_redis", true);
+  });
+
+  test("keeps the single agent-image Redis backup when no service image is hydrated", async () => {
+    const docker = createDockerMock();
+    docker.containerLogs.mockResolvedValue(
+      `NOUVA_SIZE_BYTES:42\nNOUVA_SHA256:${verifiedSha256}\nNOUVA_REDIS_SOURCE_MODE:aof`
+    );
+
+    await handleCreateVolumeBackup(docker as never, runtimeConfig, snapshotBackupPayload);
+
+    expect(docker.createContainer).toHaveBeenCalledTimes(1);
+    expect(docker.createVolume).not.toHaveBeenCalled();
+    const script = docker.createContainer.mock.calls[0]?.[0]?.cmd?.[2] ?? "";
+    expect(script).toContain('redis-cli -h 127.0.0.1 --rdb "$work_dir/dump.rdb"');
+    expect(script).toContain("redis-server --port 6380 --bind 127.0.0.1");
+    expect(script).not.toContain("BGREWRITEAOF");
+  });
+
+  const redisRestorePayload: RestoreVolumeBackupPayload = {
+    projectId: "proj_1",
+    serviceId: "svc_redis_1",
+    serviceName: "redis-cache",
+    variant: "redis",
+    version: "8",
+    sourceVolumeId: "vol_redis_1",
+    sourceVolumeName: "nouva-vol-vol_redis_1",
+    sourceMountPath: "/data",
+    targetVolumeId: "vol_redis_restored",
+    targetVolumeName: "nouva-vol-vol_redis_restored",
+    targetMountPath: "/data",
+    backupId: "backup_redis_1",
+    engine: "snapshot",
+    destination: snapshotBackupPayload.destination,
+    expectedObjectKey: snapshotBackupPayload.expectedObjectKey,
+    artifactFormat: "redis-rdb-tar-v1",
+    artifactSha256: verifiedSha256,
+  };
+
+  test("loads a restored Redis snapshot in the service image", async () => {
+    const docker = createDockerMock();
+
+    await handleRestoreVolumeBackup(docker as never, runtimeConfig, {
+      ...redisRestorePayload,
+      imageUrl: "redis:8",
+    });
+
+    const [fetch, verify] = docker.createContainer.mock.calls.map(
+      (call) => call[0] as DockerContainerSpec
+    );
+    expect(fetch?.cmd?.[2]).toContain('tar -C /target -xzf "$archive" dump.rdb');
+    expect(fetch?.cmd?.[2]).not.toContain("redis-server");
+    expect(fetch?.cmd?.[2]).not.toContain("redis-check-rdb");
+    expect(verify).toEqual(
+      expect.objectContaining({
+        image: "redis:8",
+        entrypoint: ["sh", "-c"],
+        hostConfig: expect.objectContaining({
+          NetworkMode: "none",
+          Mounts: [
+            expect.objectContaining({ Source: "nouva-vol-vol_redis_restored", Target: "/target" }),
+          ],
+        }),
+      })
+    );
+    expect(verify?.cmd?.[0]).toContain("redis-check-rdb /target/dump.rdb");
+    expect(verify?.cmd?.[0]).toContain("start_scratch_redis /target --appendonly no");
+    expect(docker.pullImage).toHaveBeenCalledWith("redis:8", undefined);
+  });
+
+  test("keeps the agent-image Redis restore check when no service image is hydrated", async () => {
+    const docker = createDockerMock();
+
+    await handleRestoreVolumeBackup(docker as never, runtimeConfig, redisRestorePayload);
+
+    expect(docker.createContainer).toHaveBeenCalledTimes(1);
+    const script = docker.createContainer.mock.calls[0]?.[0]?.cmd?.[2] ?? "";
+    expect(script).toContain("redis-check-rdb /target/dump.rdb");
+    expect(script).toContain("redis-server --port 6380 --bind 127.0.0.1 --dir /target");
+  });
+});

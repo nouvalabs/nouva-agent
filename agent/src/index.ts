@@ -136,6 +136,12 @@ import {
 } from "./protocol.js";
 import { createRearmableInterval } from "./rearmable-interval.js";
 import {
+  prepareRedisVolumeForMode,
+  REDIS_SCRATCH_SERVER_SHELL,
+  readRedisPersistenceMode,
+  redisStopTimeoutSeconds,
+} from "./redis-persistence.js";
+import {
   createReleasePhaseRunner,
   type ReleaseJobControlPlane,
   ReleaseJobDeferredError,
@@ -3071,6 +3077,8 @@ async function runTaskContainer(
     timeoutMs?: number;
     /** Skipped for images the caller just pulled, so repeated probes stay off the registry. */
     pull?: boolean;
+    /** For tasks that load a service's whole data set, which must fit the service's own limits. */
+    resources?: DockerResourceSettings;
   }
 ): Promise<{ logs: string }> {
   if (options.pull !== false) {
@@ -3099,6 +3107,7 @@ async function runTaskContainer(
         Target: mount.target,
         ReadOnly: mount.readOnly === true,
       })),
+      ...options.resources,
     },
   });
 
@@ -4654,6 +4663,13 @@ export function buildDatabaseContainerSpec(payload: DatabaseProvisionPayload): {
   const { env, files } = separatePgBackrestCredentials(
     Object.entries(resolved.envVars).map(([key, value]) => `${key}=${value}`)
   );
+  const resources = toDockerResourceSettings(
+    resolveRuntimeResourceLimits(payload.resourceLimits, payload.variant)
+  );
+  // A plain `docker restart` (restart_database) would otherwise SIGKILL Redis ten seconds into its
+  // final save. Payloads without a persistence mode keep the spec they always had.
+  const redisPersistenceMode =
+    payload.variant === "redis" ? readRedisPersistenceMode(payload.redisPersistenceMode) : null;
 
   const hostConfig: Record<string, unknown> = {
     Mounts: [
@@ -4666,9 +4682,7 @@ export function buildDatabaseContainerSpec(payload: DatabaseProvisionPayload): {
     RestartPolicy: {
       Name: "unless-stopped",
     },
-    ...toDockerResourceSettings(
-      resolveRuntimeResourceLimits(payload.resourceLimits, payload.variant)
-    ),
+    ...resources,
   };
 
   if (payload.publicAccessEnabled && payload.externalPort) {
@@ -4704,6 +4718,9 @@ export function buildDatabaseContainerSpec(payload: DatabaseProvisionPayload): {
       exposedPorts: {
         [`${resolved.internalPort}/tcp`]: {},
       },
+      ...(redisPersistenceMode
+        ? { stopTimeoutSeconds: redisStopTimeoutSeconds(resources.Memory) }
+        : {}),
       hostConfig,
       networkingConfig: {
         EndpointsConfig: {
@@ -4729,6 +4746,8 @@ async function deployDatabaseContainer(
   config: Pick<AgentRuntimeConfig, "privateRegistry">,
   payload: DatabaseProvisionPayload
 ) {
+  const redisPersistenceMode =
+    payload.variant === "redis" ? readRedisPersistenceMode(payload.redisPersistenceMode) : null;
   await preflightDatabasePublicPort(docker, payload);
   const { projectNetwork, resolved, volumeName, containerName, spec } =
     buildDatabaseContainerSpec(payload);
@@ -4746,9 +4765,49 @@ async function deployDatabaseContainer(
       serviceId: payload.serviceId,
     })
   );
-  const containerId = await docker.ensureContainer(spec, true, {
-    auth: resolveRegistryAuthForImage(config, resolved.image),
-  });
+  const auth = resolveRegistryAuthForImage(config, resolved.image);
+  if (redisPersistenceMode) {
+    // Pulled before the old container stops, so a floating tag resolves once: the conversion and
+    // the new container run the same image, and a registry outage cannot strand a stopped database.
+    await docker.pullImage(resolved.image, auth);
+    const resources = toDockerResourceSettings(
+      resolveRuntimeResourceLimits(payload.resourceLimits, payload.variant)
+    );
+    const volumeTaskName = (role: string) =>
+      `nouva-redis-${role}-${payload.serviceId.slice(0, 12)}`;
+    await prepareRedisVolumeForMode(
+      {
+        docker,
+        discardVolumeTask: (role) => docker.removeContainer(volumeTaskName(role), true),
+        runVolumeTask: async (task) =>
+          (
+            await runTaskContainer(docker, config, {
+              name: volumeTaskName(task.role),
+              image: resolved.image,
+              env: task.env,
+              entrypoint: ["sh", "-c"],
+              cmd: [task.script],
+              mounts: [{ source: volumeName, target: resolved.mountPath }],
+              networkMode: "none",
+              timeoutMs: task.timeoutMs,
+              pull: false,
+              resources,
+            })
+          ).logs,
+      },
+      {
+        targetMode: redisPersistenceMode,
+        containerName,
+        dataPath: resolved.dataPath,
+        memoryBytes: resources.Memory,
+      }
+    );
+  }
+  const containerId = await docker.ensureContainer(
+    spec,
+    true,
+    redisPersistenceMode ? { auth, pull: false } : { auth }
+  );
 
   return {
     projectNetwork,
@@ -5384,25 +5443,81 @@ async function handleCreateMysqlDumpBackup(
   };
 }
 
-async function handleCreateArchiveBackup(
+const REDIS_BACKUP_STAGE_ARCHIVE = "/stage/nouva-redis-backup.tar.gz";
+
+/**
+ * Captures a Redis backup in the service image, joined to the live container's network.
+ *
+ * The archive is built first and the copy of `dump.rdb` that is checked and loaded is extracted
+ * back out of it, so the bytes the upload task sends are the bytes that were proven to load. The
+ * check runs in the service image because the agent image's Redis cannot read every RDB version a
+ * floating `redis:8` writes, and the scratch server starts the way the service does so bundled
+ * module types load.
+ */
+export function buildRedisBackupCaptureScript(): string {
+  return [
+    "set -eu",
+    REDIS_SCRATCH_SERVER_SHELL,
+    'work="/stage/redis"',
+    `archive="${REDIS_BACKUP_STAGE_ARCHIVE}"`,
+    'rm -rf "$work" "$archive"',
+    'mkdir -p "$work/verify"',
+    "appendonly=$(redis-cli -h 127.0.0.1 --raw CONFIG GET appendonly | tail -n 1)",
+    "save=$(redis-cli -h 127.0.0.1 --raw CONFIG GET save | tail -n 1)",
+    'if [ "$appendonly" = yes ] && [ -n "$save" ]; then source_mode=mixed; elif [ "$appendonly" = yes ]; then source_mode=aof; elif [ -n "$save" ]; then source_mode=rdb; else source_mode=none; fi',
+    'redis-cli -h 127.0.0.1 --rdb "$work/dump.rdb"',
+    // The scratch server has no password; the live server's must not be offered to it.
+    "unset REDISCLI_AUTH",
+    'printf \'{"version":1,"backupId":"%s","artifactFormat":"redis-rdb-tar-v1","sourceMode":"%s"}\\n\' "$NOUVA_BACKUP_ID" "$source_mode" > "$work/manifest.json"',
+    'tar -C "$work" -czf "$archive" manifest.json dump.rdb',
+    'sha256=$(sha256sum "$archive" | cut -d " " -f 1)',
+    'size_bytes=$(wc -c < "$archive" | tr -d " ")',
+    'tar -C "$work/verify" -xzf "$archive"',
+    'test "$(find "$work/verify" -mindepth 1 -maxdepth 1 -type f | wc -l | tr -d " ")" = 2',
+    'redis-check-rdb "$work/verify/dump.rdb"',
+    'start_scratch_redis "$work/verify" --appendonly no',
+    "stop_scratch_redis",
+    'rm -rf "$work"',
+    'printf "NOUVA_SIZE_BYTES:%s\\n" "$size_bytes"',
+    'printf "NOUVA_SHA256:%s\\n" "$sha256"',
+    'printf "NOUVA_REDIS_SOURCE_MODE:%s\\n" "$source_mode"',
+  ].join("\n");
+}
+
+/**
+ * Uploads the archive the capture task verified, then proves the stored object is byte-identical
+ * to it. Any failure after the upload deletes the remote object.
+ */
+function buildRedisBackupUploadScript(remoteExpression: string): string {
+  return [
+    "set -eu",
+    `remote="${remoteExpression}"`,
+    `archive="${REDIS_BACKUP_STAGE_ARCHIVE}"`,
+    'download="/tmp/nouva-redis-backup.download.tar.gz"',
+    "uploaded=0",
+    'cleanup() { rm -f "$download"; if [ "$uploaded" = 1 ] && [ "$' +
+      '{NOUVA_BACKUP_OK:-0}" != 1 ]; then rclone deletefile "$remote" || true; fi; }',
+    "trap cleanup EXIT INT TERM",
+    'test "$(sha256sum "$archive" | cut -d " " -f 1)" = "$NOUVA_VERIFIED_SHA256"',
+    'rclone copyto "$archive" "$remote"',
+    "uploaded=1",
+    'rclone copyto "$remote" "$download"',
+    'test "$(sha256sum "$download" | cut -d " " -f 1)" = "$NOUVA_VERIFIED_SHA256"',
+    'printf "NOUVA_SHA256:%s\\n" "$NOUVA_VERIFIED_SHA256"',
+    "NOUVA_BACKUP_OK=1",
+  ].join("\n");
+}
+
+/**
+ * Today's single-task Redis backup, kept for control planes that do not hydrate the service image.
+ * Everything runs in the agent image, whose Redis must be able to read the service's RDB version.
+ */
+async function runLegacyRedisArchiveBackup(
   docker: DockerApiClient,
   config: Pick<AgentRuntimeConfig, "privateRegistry">,
-  payload: CreateVolumeBackupPayload
-) {
-  if (payload.variant === "mongodb") {
-    return handleCreateMongoArchiveBackup(docker, config, payload);
-  }
-  if (payload.variant === "mysql") {
-    return handleCreateMysqlDumpBackup(docker, config, payload);
-  }
-  if (payload.variant !== "redis") {
-    throw new Error(`Database-native snapshot backups do not support ${payload.variant}`);
-  }
-  const runtimeContainer =
-    payload.runtimeMetadata?.containerId ?? payload.runtimeMetadata?.containerName ?? null;
-  if (!runtimeContainer) {
-    throw new Error("Redis backup requires the authoritative live runtime container identity");
-  }
+  payload: CreateVolumeBackupPayload,
+  runtimeContainer: string
+): Promise<string> {
   const remoteExpression = buildArchiveRemoteExpression();
   const agentTaskImage = await resolveAgentTaskImage(docker);
   const { logs } = await runTaskContainer(docker, config, {
@@ -5446,7 +5561,6 @@ async function handleCreateArchiveBackup(
         'redis-check-rdb "$work_dir/restore/dump.rdb"',
         'redis-server --port 6380 --bind 127.0.0.1 --dir "$work_dir/restore" --dbfilename dump.rdb --appendonly no --daemonize yes',
         'for i in $(seq 1 30); do redis-cli -h 127.0.0.1 -p 6380 PING | grep -q PONG && break; sleep 1; test "$i" -lt 30; done',
-        'if [ "$source_mode" = aof ] || [ "$source_mode" = mixed ]; then redis-cli -h 127.0.0.1 -p 6380 CONFIG SET appendonly yes >/dev/null; redis-cli -h 127.0.0.1 -p 6380 BGREWRITEAOF >/dev/null; for i in $(seq 1 60); do state=$(redis-cli -h 127.0.0.1 -p 6380 --raw INFO persistence | sed -n "s/^aof_rewrite_in_progress:\\([01]\\).*/\\1/p" | tr -d "\\r"); test "$state" = 0 && break; sleep 1; test "$i" -lt 60; done; fi',
         "redis-cli -h 127.0.0.1 -p 6380 SHUTDOWN NOSAVE || true",
         'printf "NOUVA_SIZE_BYTES:%s\\n" "$size_bytes"',
         'printf "NOUVA_SHA256:%s\\n" "$sha256"',
@@ -5457,6 +5571,95 @@ async function handleCreateArchiveBackup(
     networkMode: `container:${runtimeContainer}`,
     timeoutMs: 30 * 60_000,
   });
+  return logs;
+}
+
+/**
+ * Captures and verifies in the service image, then uploads from the agent image, sharing a stage
+ * volume that never outlives the backup.
+ */
+async function runRedisArchiveBackup(
+  docker: DockerApiClient,
+  config: Pick<AgentRuntimeConfig, "privateRegistry">,
+  payload: CreateVolumeBackupPayload,
+  runtimeContainer: string,
+  serviceImage: string
+): Promise<string> {
+  const shortId = payload.backupId.slice(0, 12);
+  const stageVolume = `nouva-backup-stage-${shortId}`;
+  const agentTaskImage = await resolveAgentTaskImage(docker);
+  await docker.removeVolume(stageVolume, true);
+  await docker.createVolume(
+    stageVolume,
+    buildBackupStageVolumeLabels({
+      kind: "backup-stage",
+      backupId: payload.backupId,
+      serviceId: payload.serviceId,
+    })
+  );
+
+  try {
+    const { logs: captureLogs } = await runTaskContainer(docker, config, {
+      name: `nouva-backup-capture-${shortId}`,
+      image: serviceImage,
+      env: [
+        `NOUVA_BACKUP_ID=${payload.backupId}`,
+        `REDISCLI_AUTH=${payload.credentials?.password ?? ""}`,
+      ],
+      entrypoint: ["sh", "-c"],
+      cmd: [buildRedisBackupCaptureScript()],
+      mounts: [{ source: stageVolume, target: "/stage" }],
+      networkMode: `container:${runtimeContainer}`,
+      timeoutMs: 30 * 60_000,
+    });
+    const verifiedSha256 = extractPrefixedLogLine(captureLogs, "NOUVA_SHA256:");
+    if (!verifiedSha256) {
+      throw new Error("Redis backup did not return complete integrity evidence");
+    }
+
+    const { logs: uploadLogs } = await runTaskContainer(docker, config, {
+      name: `nouva-backup-${shortId}`,
+      image: agentTaskImage,
+      env: [
+        ...buildArchiveDestinationEnv(payload.destination, payload.expectedObjectKey),
+        `NOUVA_VERIFIED_SHA256=${verifiedSha256}`,
+      ],
+      cmd: ["sh", "-c", buildRedisBackupUploadScript(buildArchiveRemoteExpression())],
+      mounts: [{ source: stageVolume, target: "/stage", readOnly: true }],
+      timeoutMs: 30 * 60_000,
+    });
+    if (extractPrefixedLogLine(uploadLogs, "NOUVA_SHA256:") !== verifiedSha256) {
+      throw new Error("Redis backup upload did not confirm the verified archive");
+    }
+    return captureLogs;
+  } finally {
+    await docker.removeVolume(stageVolume, true);
+  }
+}
+
+async function handleCreateArchiveBackup(
+  docker: DockerApiClient,
+  config: Pick<AgentRuntimeConfig, "privateRegistry">,
+  payload: CreateVolumeBackupPayload
+) {
+  if (payload.variant === "mongodb") {
+    return handleCreateMongoArchiveBackup(docker, config, payload);
+  }
+  if (payload.variant === "mysql") {
+    return handleCreateMysqlDumpBackup(docker, config, payload);
+  }
+  if (payload.variant !== "redis") {
+    throw new Error(`Database-native snapshot backups do not support ${payload.variant}`);
+  }
+  const runtimeContainer =
+    payload.runtimeMetadata?.containerId ?? payload.runtimeMetadata?.containerName ?? null;
+  if (!runtimeContainer) {
+    throw new Error("Redis backup requires the authoritative live runtime container identity");
+  }
+  const serviceImage = payload.imageUrl?.trim();
+  const logs = serviceImage
+    ? await runRedisArchiveBackup(docker, config, payload, runtimeContainer, serviceImage)
+    : await runLegacyRedisArchiveBackup(docker, config, payload, runtimeContainer);
 
   const sizeBytes = Number.parseInt(extractPrefixedLogLine(logs, "NOUVA_SIZE_BYTES:") ?? "", 10);
   const artifactSha256 = extractPrefixedLogLine(logs, "NOUVA_SHA256:");
@@ -5620,6 +5823,20 @@ async function handleRestoreMysqlDumpBackup(
   };
 }
 
+/**
+ * Loads a restored `dump.rdb` in the service image, started the way the service starts, so a
+ * snapshot the service's own Redis cannot read fails the restore rather than the cutover.
+ */
+export function buildRedisRestoreVerifyScript(): string {
+  return [
+    "set -eu",
+    REDIS_SCRATCH_SERVER_SHELL,
+    "redis-check-rdb /target/dump.rdb",
+    "start_scratch_redis /target --appendonly no",
+    "stop_scratch_redis",
+  ].join("\n");
+}
+
 async function handleRestoreArchiveBackup(
   docker: DockerApiClient,
   config: Pick<AgentRuntimeConfig, "privateRegistry">,
@@ -5633,6 +5850,7 @@ async function handleRestoreArchiveBackup(
   }
   const remoteExpression = buildArchiveRemoteExpression();
   const agentTaskImage = await resolveAgentTaskImage(docker);
+  const serviceImage = payload.imageUrl?.trim();
   await docker.createVolume(
     payload.targetVolumeName,
     buildManagedVolumeLabels({
@@ -5664,16 +5882,33 @@ async function handleRestoreArchiveBackup(
         'printf "%s\\n" "$entries" | grep -qx "manifest.json"',
         'printf "%s\\n" "$entries" | grep -qx "dump.rdb"',
         'tar -C /target -xzf "$archive" dump.rdb',
-        "redis-check-rdb /target/dump.rdb",
-        "redis-server --port 6380 --bind 127.0.0.1 --dir /target --dbfilename dump.rdb --appendonly no --daemonize yes",
-        'for i in $(seq 1 30); do redis-cli -h 127.0.0.1 -p 6380 PING | grep -q PONG && break; sleep 1; test "$i" -lt 30; done',
-        "redis-cli -h 127.0.0.1 -p 6380 SHUTDOWN NOSAVE || true",
+        // Without the service image the agent image's Redis is the only one available to check
+        // with, which is what every restore did before the control plane hydrated it.
+        ...(serviceImage
+          ? []
+          : [
+              "redis-check-rdb /target/dump.rdb",
+              "redis-server --port 6380 --bind 127.0.0.1 --dir /target --dbfilename dump.rdb --appendonly no --daemonize yes",
+              'for i in $(seq 1 30); do redis-cli -h 127.0.0.1 -p 6380 PING | grep -q PONG && break; sleep 1; test "$i" -lt 30; done',
+              "redis-cli -h 127.0.0.1 -p 6380 SHUTDOWN NOSAVE || true",
+            ]),
         'printf "NOUVA_SHA256:%s\\n" "$actual_sha256"',
       ].join("\n"),
     ],
     mounts: [{ source: payload.targetVolumeName, target: "/target" }],
     timeoutMs: 30 * 60_000,
   });
+  if (serviceImage) {
+    await runTaskContainer(docker, config, {
+      name: `nouva-restore-verify-${payload.backupId.slice(0, 12)}`,
+      image: serviceImage,
+      entrypoint: ["sh", "-c"],
+      cmd: [buildRedisRestoreVerifyScript()],
+      mounts: [{ source: payload.targetVolumeName, target: "/target" }],
+      networkMode: "none",
+      timeoutMs: 30 * 60_000,
+    });
+  }
 
   return {
     volumeName: payload.targetVolumeName,
@@ -6083,20 +6318,15 @@ export function buildRedisExternalBackupImportScript(): string {
     'mkdir -p "$NOUVA_DATA_PATH"',
     'cp "$NOUVA_IMPORT_ARTIFACT" "$NOUVA_DATA_PATH/dump.rdb"',
     `printf "${EXTERNAL_BACKUP_IMPORT_RESTORED_MARKER}%s\\n" 1`,
-    'redis-server --port 6380 --bind 127.0.0.1 --dir "$NOUVA_DATA_PATH" --dbfilename dump.rdb --appendonly no --daemonize yes',
-    "ready=0",
-    "for i in $(seq 1 120); do",
-    "  if redis-cli -h 127.0.0.1 -p 6380 PING 2>/dev/null | grep -q PONG; then ready=1; break; fi",
-    "  sleep 1",
-    "done",
-    'if [ "$ready" != 1 ]; then',
+    REDIS_SCRATCH_SERVER_SHELL,
+    'if ! start_scratch_redis "$NOUVA_DATA_PATH" --appendonly no; then',
     '  echo "The destination Redis server did not load the imported snapshot" >&2',
     "  exit 1",
     "fi",
     'keyspace=$(redis-cli -h 127.0.0.1 -p 6380 INFO keyspace | tr -d "\\r")',
     'keys=$(printf "%s\\n" "$keyspace" | grep "^db" | cut -d "=" -f 2 | cut -d "," -f 1 | awk \'{ total += $1 } END { printf "%d\\n", total }\')',
     'volatile=$(printf "%s\\n" "$keyspace" | grep "^db" | cut -d "=" -f 3 | cut -d "," -f 1 | awk \'{ total += $1 } END { printf "%d\\n", total }\')',
-    "redis-cli -h 127.0.0.1 -p 6380 SHUTDOWN NOSAVE >/dev/null 2>&1 || true",
+    "stop_scratch_redis",
     'printf "NOUVA_IMPORT_KEYS:%s\\n" "$keys"',
     'printf "NOUVA_IMPORT_VOLATILE_KEYS:%s\\n" "$volatile"',
   ].join("\n");

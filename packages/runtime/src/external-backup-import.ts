@@ -384,20 +384,35 @@ function readPostgresReleaseVersion(serverVersion: string): string | null {
 }
 
 /**
- * Highest RDB file version each supported Redis line can load.
+ * What the header pre-flight may assume about the RDB versions a Redis destination can load.
  *
- * Redis refuses an RDB newer than its own writer version outright, so this table is the whole
- * compatibility rule. A destination version absent from the table is a rejection, not a default:
- * guessing here would admit a snapshot the destination cannot open.
+ * - `pinned`: the destination tag is one Redis minor, whose writer version is its ceiling. Redis
+ *   refuses an RDB newer than that outright.
+ * - `floating`: the destination tag follows the newest minor of a major (`redis:8`), and the RDB
+ *   format moves inside a major (8.0 and 8.2 write 12, 8.6 writes 13, 8.12 writes 17). No constant
+ *   is a ceiling, so the header is not judged; the import's load of the snapshot in a scratch
+ *   server of the destination image decides, and it fails the import if Redis cannot read it.
+ * - `unknown`: a version this table does not describe. That is a rejection, not a default:
+ *   guessing would admit a snapshot the destination cannot open.
  */
-const REDIS_MAX_READABLE_RDB_VERSION: Record<string, number> = {
-  "7.0": 10,
-  "7.2": 11,
-  "7.4": 12,
+export type RedisRdbCeiling =
+  | { kind: "pinned"; maxReadableRdbVersion: number }
+  | { kind: "floating" }
+  | { kind: "unknown" };
+
+const REDIS_RDB_CEILING_BY_VERSION: Readonly<Record<string, RedisRdbCeiling>> = {
+  "7.0": { kind: "pinned", maxReadableRdbVersion: 10 },
+  "7.2": { kind: "pinned", maxReadableRdbVersion: 11 },
+  "7.4": { kind: "pinned", maxReadableRdbVersion: 12 },
+  "8": { kind: "floating" },
 };
 
-export function getMaxReadableRdbVersion(destinationVersion: string): number | null {
-  return REDIS_MAX_READABLE_RDB_VERSION[destinationVersion.trim()] ?? null;
+export function getRedisRdbCeiling(destinationVersion: string): RedisRdbCeiling {
+  const version = destinationVersion.trim();
+  // The version arrives in a work payload: `constructor` must not find an inherited property.
+  return Object.hasOwn(REDIS_RDB_CEILING_BY_VERSION, version)
+    ? (REDIS_RDB_CEILING_BY_VERSION[version] ?? { kind: "unknown" })
+    : { kind: "unknown" };
 }
 
 export function isSha256Digest(value: string): boolean {
@@ -433,7 +448,9 @@ export interface ExternalBackupImportDestination {
  *   - the bytes hash to the digest registered before the upload slot was issued (integrity, and
  *     binding to the authenticated principal who registered it);
  *   - the container really is the declared format, read from its header rather than its name;
- *   - the engine that wrote it is one the destination can restore from.
+ *   - the engine that wrote it is one the destination can restore from. A floating Redis
+ *     destination is the exception: its image decides when it loads the snapshot (see
+ *     `RedisRdbCeiling`), so a verified header there proves only that the file is an RDB.
  *
  * What it does not assert: who authored the dump, that its contents are benign, or that the
  * statements inside it are safe to execute. A custom-format archive still carries arbitrary SQL
@@ -512,18 +529,18 @@ export function verifyExternalBackupArtifact(input: {
     };
   }
 
-  const maxReadable = getMaxReadableRdbVersion(destination.version);
-  if (maxReadable === null) {
+  const ceiling = getRedisRdbCeiling(destination.version);
+  if (ceiling.kind === "unknown") {
     return reject(
       "engine_version_incompatible",
       `Destination Redis version "${destination.version}" has no recorded RDB compatibility range`
     );
   }
-  if (parsed.header.rdbVersion > maxReadable) {
+  if (ceiling.kind === "pinned" && parsed.header.rdbVersion > ceiling.maxReadableRdbVersion) {
     return reject(
       "engine_version_incompatible",
       `Snapshot uses RDB version ${parsed.header.rdbVersion}; Redis ${destination.version} reads ` +
-        `up to RDB version ${maxReadable}`
+        `up to RDB version ${ceiling.maxReadableRdbVersion}`
     );
   }
 

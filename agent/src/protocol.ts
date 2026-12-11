@@ -316,6 +316,7 @@ export type AgentCapabilities = {
   postgresRepositoryLineageV1?: boolean;
   workerShutdownPolicyV1?: boolean;
   releasePhasesV1?: boolean;
+  redisPersistenceModeV1?: boolean;
   [key: string]: boolean | undefined;
 };
 
@@ -721,6 +722,11 @@ export interface DatabaseProvisionPayload {
    * already replaced" from "a previous wipe's receipt".
    */
   pgbackrestRepositoryGeneration?: number | null;
+  /**
+   * Redis only. Absent means a control plane that predates persistence modes: the agent then
+   * provisions exactly as it did before them, with no volume inspection or conversion.
+   */
+  redisPersistenceMode?: "snapshot" | "append_only";
 }
 
 export interface ReconcileServiceResourcesPayload {
@@ -984,6 +990,10 @@ export function getDefaultAgentCapabilities(): AgentCapabilities {
     // Declares that a build deployment's pre-activation job and verification run under a claim
     // the control plane records. Without it, deployments with release phases wait in the queue.
     releasePhasesV1: true,
+    // Declares that a Redis provision converts the volume to the hydrated `redisPersistenceMode`
+    // before the container starts, and that Redis backups and restores are verified in the
+    // service image. Without it the control plane refuses append-only persistence.
+    redisPersistenceModeV1: true,
   };
 }
 

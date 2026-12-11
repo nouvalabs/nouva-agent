@@ -511,6 +511,10 @@ describe("agent protocol", () => {
     expect(capabilities.managedVolumeCapacityV1).toBe(true);
   });
 
+  test("advertises Redis persistence modes so the control plane allows append-only", () => {
+    expect(resolveAgentCapabilities(getAgentRuntimeConfig()).redisPersistenceModeV1).toBe(true);
+  });
+
   test("parses host metrics snapshots with cpu, memory, disk, and load data", () => {
     const snapshot = {
       currentCpuStat: "cpu  150 0 150 900 0 0 0 0 0 0\ncpu0 75 0 75 450 0 0 0 0 0 0",
