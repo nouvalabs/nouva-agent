@@ -61,6 +61,7 @@ import {
   type BuildLogPublisher,
   createBuildLogPublisher,
 } from "./build-logs.js";
+import { ensureBuildkitImage } from "./buildkit-image.js";
 import { detectHostClockSync, evaluateClockSync } from "./clock-sync.js";
 import { collectManagedContainerLogConfigValidationCheck } from "./container-log-reconciliation.js";
 import { countRestartLoop, readRestartCount } from "./container-restarts.js";
@@ -223,6 +224,12 @@ const APP_DOMAIN = process.env.NOUVA_APP_DOMAIN || "up.nouva.cloud";
 const DATA_VOLUME = process.env.NOUVA_AGENT_DATA_VOLUME || "nouva-agent-data";
 const BUILDKIT_CONTAINER_NAME = process.env.NOUVA_AGENT_BUILDKIT_CONTAINER || "nouva-buildkitd";
 const BUILDKIT_IMAGE = "moby/buildkit:v0.17.0";
+// Validation runs inside the heartbeat, whose watchdog gives a tick 90 seconds. A first pull on a
+// new server is cut off after most of that, even while it is still downloading; it is reported and
+// retried on the next tick, and Docker keeps the layers it already fetched.
+const VALIDATION_BUILDKIT_PULL_DEADLINE_MS = 60_000;
+// The control plane answers /health in milliseconds; an unanswered probe must not hold the tick.
+const VALIDATION_OUTBOUND_CHECK_TIMEOUT_MS = 10_000;
 const GIT_BIN = process.env.GIT_PATH || "git";
 const RAILPACK_BIN = process.env.RAILPACK_PATH || "railpack";
 const BUILDCTL_BIN = process.env.BUILDCTL_PATH || "buildctl";
@@ -1243,7 +1250,8 @@ export async function lookupPublicIp(
 async function collectValidationSnapshot(
   docker: DockerApiClient,
   config: AgentRuntimeConfig,
-  credentials?: StoredCredentials | null
+  credentials?: StoredCredentials | null,
+  onStep: (step: string) => void = () => {}
 ): Promise<ValidationSnapshot> {
   const checks: ValidationSnapshot["latestValidationReport"]["checks"] = [];
   const hostOsId = (process.env.NOUVA_HOST_OS_ID || "unknown").toLowerCase();
@@ -1273,6 +1281,7 @@ async function collectValidationSnapshot(
   );
 
   let dockerVersion: string | null = null;
+  onStep("Docker Engine check");
   try {
     const version = await docker.request<{ Version?: string }>("GET", "/version");
     dockerVersion = version.Version ?? null;
@@ -1296,6 +1305,7 @@ async function collectValidationSnapshot(
     );
   }
 
+  onStep("build tool availability check");
   const [gitPath, railpackPath, buildctlPath] = await Promise.all([
     checkCommandAvailability(GIT_BIN),
     checkCommandAvailability(RAILPACK_BIN),
@@ -1331,8 +1341,10 @@ async function collectValidationSnapshot(
   );
 
   if (dockerVersion) {
+    onStep("container log configuration check");
     checks.push(await collectManagedContainerLogConfigValidationCheck(docker));
 
+    onStep("Traefik reconcile and checks");
     let traefikBootstrapError: Error | null = null;
     try {
       await ensureAdoptedTraefikRuntime(docker, config);
@@ -1350,8 +1362,13 @@ async function collectValidationSnapshot(
       ))
     );
 
+    onStep("BuildKit image check");
     try {
-      await ensureBuildkitImage(docker);
+      await ensureBuildkitImage(docker, {
+        image: BUILDKIT_IMAGE,
+        legacyContainerName: BUILDKIT_CONTAINER_NAME,
+        pullDeadlineMs: VALIDATION_BUILDKIT_PULL_DEADLINE_MS,
+      });
       checks.push(
         buildCheck(
           "buildkit",
@@ -1374,6 +1391,7 @@ async function collectValidationSnapshot(
     }
 
     if (config.imageStoreMode === "local-registry") {
+      onStep("local registry reconcile");
       try {
         await ensureLocalRegistryRuntime(docker, config);
         checks.push(
@@ -1406,6 +1424,7 @@ async function collectValidationSnapshot(
           )
         );
       } else {
+        onStep("Alloy reconcile and checks");
         let alloyBootstrapError: Error | null = null;
         try {
           await ensureAlloyRuntime(docker, getAlloyRuntimeInput(credentials, config), {
@@ -1458,6 +1477,7 @@ async function collectValidationSnapshot(
 
   let diskBytesAvailable: number | null = null;
   let diskTotalBytes: number | null = null;
+  onStep("Docker storage check");
   try {
     const disk = await inspectDockerStorageFilesystem(docker);
     diskBytesAvailable = disk.diskAvailableBytes;
@@ -1493,8 +1513,11 @@ async function collectValidationSnapshot(
     );
   }
 
+  onStep("control plane reachability check");
   try {
-    const response = await fetch(`${API_URL}/health`);
+    const response = await fetch(`${API_URL}/health`, {
+      signal: AbortSignal.timeout(VALIDATION_OUTBOUND_CHECK_TIMEOUT_MS),
+    });
     checks.push(
       buildCheck(
         "outbound",
@@ -1534,6 +1557,7 @@ async function collectValidationSnapshot(
     )
   );
 
+  onStep("host kernel and network checks");
   // IP forwarding — required for all Docker container networking and NAT
   try {
     const ipForward = (await readFile("/hostfs/proc/sys/net/ipv4/ip_forward", "utf8")).trim();
@@ -1581,6 +1605,7 @@ async function collectValidationSnapshot(
   let agentHelperImage: string | null = null;
   let agentHelperImageError: string | null = null;
   if (dockerVersion !== null) {
+    onStep("agent helper image lookup");
     try {
       agentHelperImage = await resolveAgentTaskImage(docker);
     } catch (error) {
@@ -1589,6 +1614,7 @@ async function collectValidationSnapshot(
     }
   }
 
+  onStep("host clock probe");
   // Clock synchronisation — drift breaks TLS, ACME challenges, and pgBackRest PITR
   {
     const clockSync = evaluateClockSync(
@@ -1656,6 +1682,7 @@ async function collectValidationSnapshot(
   // The agent raises the limit itself (see host-tuning.ts) before reporting on it.
   let hostTuningMessage: string | null = agentHelperImageError;
   if (agentHelperImage !== null) {
+    onStep("host kernel tuning");
     try {
       const tuning = await ensureHostKernelSettings(docker, {
         image: agentHelperImage,
@@ -1701,6 +1728,7 @@ async function collectValidationSnapshot(
     );
   }
 
+  onStep("public IP lookup");
   const publicIp = await lookupPublicIp();
 
   const summary = checks.reduce(
@@ -2320,8 +2348,8 @@ async function sendHeartbeat(
 ): Promise<AgentRuntimeConfig> {
   return sendAgentHeartbeat(
     {
-      collectSnapshot: (currentConfig) =>
-        collectValidationSnapshot(docker, currentConfig, credentials),
+      collectSnapshot: (currentConfig, onStep) =>
+        collectValidationSnapshot(docker, currentConfig, credentials, onStep),
       reconcileTraefik: (nextConfig) => {
         adoptedTraefikConfig.adopt(nextConfig);
         return ensureTraefikRuntimeSerialized(docker, getTraefikRuntimeInput(nextConfig));
@@ -2826,24 +2854,6 @@ function getBuildkitResourceLimits(): EffectiveServiceResourceLimits {
   };
 }
 
-/**
- * Every build runs against its own scoped daemon, because a daemon has to carry the deploying
- * service's resource limits and the control plane always sends them. The long-lived
- * `nouva-buildkitd` container therefore never built anything — it sat at 0% CPU holding a cache
- * nothing read (#184). What is worth doing up front is having the image on disk, so the first build
- * of a fresh server does not pay for the pull, and so a Docker or registry problem surfaces during
- * validation rather than mid-deploy.
- */
-async function ensureBuildkitImage(
-  docker: Pick<DockerApiClient, "pullImage" | "inspectContainer" | "removeContainer">
-): Promise<void> {
-  if (await docker.inspectContainer(BUILDKIT_CONTAINER_NAME)) {
-    await docker.removeContainer(BUILDKIT_CONTAINER_NAME, true);
-  }
-
-  await docker.pullImage(BUILDKIT_IMAGE);
-}
-
 async function ensureLocalRegistryRuntime(
   docker: Pick<DockerApiClient, "ensureContainer">,
   config: Pick<AgentRuntimeConfig, "localRegistryPort">
@@ -3162,7 +3172,10 @@ async function ensureBaseRuntime(
   config: AgentRuntimeConfig
 ): Promise<void> {
   await ensureAdoptedTraefikRuntime(docker, config);
-  await ensureBuildkitImage(docker);
+  await ensureBuildkitImage(docker, {
+    image: BUILDKIT_IMAGE,
+    legacyContainerName: BUILDKIT_CONTAINER_NAME,
+  });
   if (config.imageStoreMode === "local-registry") {
     await ensureLocalRegistryRuntime(docker, config);
   }

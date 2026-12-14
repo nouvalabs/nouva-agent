@@ -11,6 +11,11 @@ type DockerRequestBody = Record<string, unknown> | Buffer | string | null;
 interface DockerRequestOptions {
   contentType?: string;
   headers?: Record<string, string>;
+  /**
+   * Ends the request this long after it starts, whatever it is doing. The positional timeout is
+   * an idle limit: a response that keeps streaming, as an image pull does, never reaches it.
+   */
+  deadlineMs?: number;
 }
 
 export class DockerApiError extends Error {
@@ -396,6 +401,124 @@ function buildTarArchive(files: readonly DockerContainerFile[]): Buffer {
   return Buffer.concat(blocks);
 }
 
+const DOCKER_SOCKET_PATH = "/var/run/docker.sock";
+
+/**
+ * One request to a Docker Engine socket. The socket path is a parameter so the limits can be tested
+ * against a real stream; the agent always talks to DOCKER_SOCKET_PATH.
+ */
+export function sendDockerSocketRequest(
+  socketPath: string,
+  method: HttpMethod,
+  path: string,
+  body?: DockerRequestBody,
+  timeoutMs?: number,
+  options: DockerRequestOptions = {}
+): Promise<Buffer> {
+  return new Promise((settleResolve, settleReject) => {
+    // Both limits are this function's own timers, settled here. The request's events cannot be
+    // trusted for it under Bun, which the agent runs on: destroying a request whose response has
+    // started emits no "error", its idle timeout stops firing once headers arrive, and "close"
+    // comes while the body is still streaming. Relying on them left a timed-out pull pending for
+    // good, holding whatever awaited it.
+    let idle: ReturnType<typeof setTimeout> | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const clearLimits = () => {
+      clearTimeout(idle);
+      clearTimeout(deadline);
+    };
+    const resolve = (raw: Buffer) => {
+      clearLimits();
+      settleResolve(raw);
+    };
+    const reject = (error: unknown) => {
+      clearLimits();
+      settleReject(error);
+    };
+
+    let payload: Buffer | string | null = null;
+    let headers: Record<string, string> | undefined;
+
+    if (body !== null && body !== undefined) {
+      if (Buffer.isBuffer(body) || typeof body === "string") {
+        payload = body;
+        const payloadLength = Buffer.isBuffer(payload)
+          ? payload.length
+          : Buffer.byteLength(payload, "utf8");
+        headers = {
+          "content-type": options.contentType ?? "application/octet-stream",
+          "content-length": String(payloadLength),
+          ...(options.headers ?? {}),
+        };
+      } else {
+        payload = JSON.stringify(body);
+        headers = {
+          "content-type": options.contentType ?? "application/json",
+          ...(options.headers ?? {}),
+        };
+      }
+    } else if (options.headers) {
+      headers = { ...options.headers };
+    }
+
+    const req = http.request(
+      {
+        socketPath,
+        path,
+        method,
+        headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          restartIdleLimit();
+        });
+        res.on("error", reject);
+        res.on("end", () => {
+          const raw = Buffer.concat(chunks);
+          const statusCode = res.statusCode ?? 500;
+          if (statusCode >= 400) {
+            reject(new DockerApiError(statusCode, method, path, raw.toString("utf8")));
+            return;
+          }
+
+          resolve(raw);
+        });
+      }
+    );
+
+    const abandon = (error: Error) => {
+      reject(error);
+      req.destroy(error);
+    };
+
+    const restartIdleLimit = () => {
+      if (!timeoutMs) {
+        return;
+      }
+      clearTimeout(idle);
+      idle = setTimeout(() => {
+        abandon(new Error(`Docker API timed out (${timeoutMs}ms): ${method} ${path}`));
+      }, timeoutMs);
+    };
+    restartIdleLimit();
+
+    if (options.deadlineMs) {
+      const deadlineMs = options.deadlineMs;
+      deadline = setTimeout(() => {
+        abandon(new Error(`Docker API exceeded its ${deadlineMs}ms deadline: ${method} ${path}`));
+      }, deadlineMs);
+    }
+
+    req.on("error", reject);
+    if (payload !== null) {
+      req.write(payload);
+    }
+    req.end();
+  });
+}
+
 export class DockerApiClient {
   private constructor(private readonly apiVersion: string) {}
 
@@ -412,69 +535,7 @@ export class DockerApiClient {
     timeoutMs?: number,
     options: DockerRequestOptions = {}
   ): Promise<Buffer> {
-    return new Promise((resolve, reject) => {
-      let payload: Buffer | string | null = null;
-      let headers: Record<string, string> | undefined;
-
-      if (body !== null && body !== undefined) {
-        if (Buffer.isBuffer(body) || typeof body === "string") {
-          payload = body;
-          const payloadLength = Buffer.isBuffer(payload)
-            ? payload.length
-            : Buffer.byteLength(payload, "utf8");
-          headers = {
-            "content-type": options.contentType ?? "application/octet-stream",
-            "content-length": String(payloadLength),
-            ...(options.headers ?? {}),
-          };
-        } else {
-          payload = JSON.stringify(body);
-          headers = {
-            "content-type": options.contentType ?? "application/json",
-            ...(options.headers ?? {}),
-          };
-        }
-      } else if (options.headers) {
-        headers = { ...options.headers };
-      }
-
-      const req = http.request(
-        {
-          socketPath: "/var/run/docker.sock",
-          path,
-          method,
-          headers,
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          res.on("data", (chunk) => {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-          });
-          res.on("end", () => {
-            const raw = Buffer.concat(chunks);
-            const statusCode = res.statusCode ?? 500;
-            if (statusCode >= 400) {
-              reject(new DockerApiError(statusCode, method, path, raw.toString("utf8")));
-              return;
-            }
-
-            resolve(raw);
-          });
-        }
-      );
-
-      if (timeoutMs) {
-        req.setTimeout(timeoutMs, () => {
-          req.destroy(new Error(`Docker API timed out (${timeoutMs}ms): ${method} ${path}`));
-        });
-      }
-
-      req.on("error", reject);
-      if (payload !== null) {
-        req.write(payload);
-      }
-      req.end();
-    });
+    return sendDockerSocketRequest(DOCKER_SOCKET_PATH, method, path, body, timeoutMs, options);
   }
 
   private static async rawRequest(
@@ -593,7 +654,11 @@ export class DockerApiClient {
     };
   }
 
-  async pullImage(image: string, auth?: RegistryAuth): Promise<void> {
+  /**
+   * `deadlineMs` bounds the whole pull. Without it only a pull that goes silent for five minutes
+   * is cut off, and one that keeps making progress runs as long as it needs.
+   */
+  async pullImage(image: string, auth?: RegistryAuth, deadlineMs?: number): Promise<void> {
     const headers = auth
       ? {
           "X-Registry-Auth": Buffer.from(
@@ -612,7 +677,7 @@ export class DockerApiClient {
       `/images/create?fromImage=${encodeURIComponent(image)}`,
       null,
       5 * 60_000,
-      { headers }
+      { headers, deadlineMs }
     );
   }
 

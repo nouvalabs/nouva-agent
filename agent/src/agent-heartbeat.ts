@@ -7,8 +7,15 @@ import type {
 type HeartbeatSnapshot = Omit<AgentHeartbeatRequest, "serverId" | "agentVersion">;
 
 export interface AgentHeartbeatDependencies {
-  /** Validation also retries reconciliation of the currently adopted runtime config. */
-  collectSnapshot: (config: AgentRuntimeConfig) => Promise<HeartbeatSnapshot>;
+  /**
+   * Validation also retries reconciliation of the currently adopted runtime config. It names each
+   * step as it starts, because the snapshot cannot be cancelled: when a tick overruns, the step it
+   * was in is the only record of what held it.
+   */
+  collectSnapshot: (
+    config: AgentRuntimeConfig,
+    onStep: (step: string) => void
+  ) => Promise<HeartbeatSnapshot>;
   request: (snapshot: HeartbeatSnapshot, signal?: AbortSignal) => Promise<Response>;
   /** Enforces the single-use registration token and adopts credentials in place. */
   reregister: (config: AgentRuntimeConfig, signal?: AbortSignal) => Promise<AgentRuntimeConfig>;
@@ -28,11 +35,34 @@ export async function sendAgentHeartbeat(
   config: AgentRuntimeConfig,
   signal?: AbortSignal
 ): Promise<AgentRuntimeConfig> {
-  const snapshot = await dependencies.collectSnapshot(config);
+  let step = "starting";
+  const reportOverrun = () => {
+    console.error(`[nouva-agent] heartbeat overran its deadline during: ${step}`);
+  };
+  signal?.addEventListener("abort", reportOverrun, { once: true });
+
+  try {
+    return await runHeartbeat(dependencies, config, signal, (next) => {
+      step = next;
+    });
+  } finally {
+    signal?.removeEventListener("abort", reportOverrun);
+  }
+}
+
+async function runHeartbeat(
+  dependencies: AgentHeartbeatDependencies,
+  config: AgentRuntimeConfig,
+  signal: AbortSignal | undefined,
+  onStep: (step: string) => void
+): Promise<AgentRuntimeConfig> {
+  const snapshot = await dependencies.collectSnapshot(config, onStep);
+  onStep("heartbeat request");
   const response = await dependencies.request(snapshot, signal);
 
   let next: AgentRuntimeConfig;
   if (response.status === 401) {
+    onStep("agent re-registration");
     next = await dependencies.reregister(config, signal);
   } else {
     if (!response.ok) {
@@ -40,6 +70,7 @@ export async function sendAgentHeartbeat(
     }
     const body = (await response.json()) as AgentHeartbeatResponse;
     next = body.config;
+    onStep("redaction context reload");
     await dependencies.reloadRedactionContext(next, config);
   }
 
@@ -48,6 +79,7 @@ export async function sendAgentHeartbeat(
       JSON.stringify(config.trustedForwardedPeers ?? []) ||
     next.proxyReadTimeoutSeconds !== config.proxyReadTimeoutSeconds
   ) {
+    onStep("Traefik reload for changed proxy settings");
     try {
       await dependencies.reconcileTraefik(next);
     } catch {

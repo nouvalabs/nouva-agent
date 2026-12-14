@@ -423,3 +423,85 @@ describe("agent heartbeat trust propagation", () => {
     expect(fixture.liveHash()).toBe(fixture.hashFor([]));
   });
 });
+
+describe("agent heartbeat overrun reporting", () => {
+  function dependencies(
+    overrides: Partial<AgentHeartbeatDependencies> = {}
+  ): AgentHeartbeatDependencies {
+    const config = getAgentRuntimeConfig();
+    return {
+      collectSnapshot: async () => ({}) as never,
+      request: async () => new Response(JSON.stringify({ config }), { status: 200 }),
+      reregister: async () => config,
+      reloadRedactionContext: async () => {},
+      reconcileTraefik: async () => {},
+      ...overrides,
+    };
+  }
+
+  test("names the snapshot step a tick was in when its deadline aborts it", async () => {
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    const controller = new AbortController();
+    let releaseSnapshot: () => void = () => {};
+
+    const heartbeat = sendAgentHeartbeat(
+      dependencies({
+        collectSnapshot: async (_config, onStep) => {
+          onStep("Docker Engine check");
+          onStep("BuildKit image check");
+          await new Promise<void>((resolve) => {
+            releaseSnapshot = resolve;
+          });
+          return {} as never;
+        },
+      }),
+      getAgentRuntimeConfig(),
+      controller.signal
+    );
+
+    await Promise.resolve();
+    controller.abort();
+
+    expect(errors).toHaveBeenCalledWith(
+      "[nouva-agent] heartbeat overran its deadline during: BuildKit image check"
+    );
+
+    releaseSnapshot();
+    await heartbeat;
+  });
+
+  test("names the request when the snapshot finished and the control plane did not answer", async () => {
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    const controller = new AbortController();
+
+    const heartbeat = sendAgentHeartbeat(
+      dependencies({
+        request: (_snapshot, signal) =>
+          new Promise<Response>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          }),
+      }),
+      getAgentRuntimeConfig(),
+      controller.signal
+    );
+
+    await Promise.resolve();
+    await Promise.resolve();
+    controller.abort();
+
+    await expect(heartbeat).rejects.toThrow("aborted");
+    expect(errors).toHaveBeenCalledWith(
+      "[nouva-agent] heartbeat overran its deadline during: heartbeat request"
+    );
+  });
+
+  test("a heartbeat that finishes in time reports nothing, even if its signal aborts later", async () => {
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    const controller = new AbortController();
+
+    await sendAgentHeartbeat(dependencies(), getAgentRuntimeConfig(), controller.signal);
+    controller.abort();
+
+    expect(errors).not.toHaveBeenCalled();
+  });
+});
