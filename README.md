@@ -26,7 +26,7 @@ Merges to `main` and plain tag pushes do not publish `ghcr.io/nouvalabs/nouva-ag
 
 ## Prerequisites
 
-- [Bun](https://bun.sh) ≥ 1.3.5
+- [Bun](https://bun.sh) ≥ 1.4.5
 - [Docker](https://docs.docker.com/get-docker/)
 - Git
 

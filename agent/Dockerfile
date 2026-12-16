@@ -1,4 +1,4 @@
-FROM oven/bun:1.3.5-debian AS builder
+FROM oven/bun:1.4.5-debian AS builder
 
 WORKDIR /app
 
@@ -13,7 +13,7 @@ COPY packages/runtime ./packages/runtime
 WORKDIR /app/agent
 RUN bun run check-types
 
-FROM oven/bun:1.3.5-debian AS runner
+FROM oven/bun:1.4.5-debian AS runner
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \

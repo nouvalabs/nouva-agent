@@ -1,14 +1,16 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { MAX_WORKER_SHUTDOWN_GRACE_PERIOD_SECONDS } from "@repo/runtime/worker-shutdown";
 import { sendDockerSocketRequest } from "./docker-api.js";
 
 const servers: http.Server[] = [];
 const sockets: string[] = [];
 
 afterEach(async () => {
+  jest.useRealTimers();
   for (const server of servers.splice(0)) {
     server.closeAllConnections();
     server.close();
@@ -103,5 +105,92 @@ describe("sendDockerSocketRequest", () => {
     await new Promise((resolve) => setTimeout(resolve, 120));
 
     expect(body.toString("utf8")).toBe("ok");
+  });
+
+  /**
+   * A stand-in engine that sends a whole JSON body and never ends the response, which is what a
+   * call looks like when the runtime loses the end of a response Docker did finish. Resolves
+   * `answered` once the body is on the wire.
+   */
+  async function listenWithoutEnding(): Promise<{ answered: Promise<void>; socketPath: string }> {
+    let markAnswered: () => void = () => undefined;
+    const answered = new Promise<void>((resolve) => {
+      markAnswered = resolve;
+    });
+    const socketPath = await listen((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"ID":"engine"}', () => markAnswered());
+    });
+    return { answered, socketPath };
+  }
+
+  /** Reports whether `promise` has settled yet, without waiting for it. */
+  function watchSettlement(promise: Promise<unknown>): () => Promise<boolean> {
+    let settled = false;
+    const mark = () => {
+      settled = true;
+    };
+    promise.then(mark, mark);
+    return async () => {
+      // A limit that fired rejects the request a few microtasks later.
+      for (let turn = 0; turn < 5; turn++) {
+        await Promise.resolve();
+      }
+      return settled;
+    };
+  }
+
+  test("gives up on a read that names no limit thirty seconds after the response went silent", async () => {
+    const { answered, socketPath } = await listenWithoutEnding();
+    jest.useFakeTimers();
+
+    const request = sendDockerSocketRequest(socketPath, "GET", "/info");
+    const hasSettled = watchSettlement(request);
+    await answered;
+    jest.advanceTimersByTime(29_000);
+    const settledEarly = await hasSettled();
+    jest.advanceTimersByTime(1_000);
+    jest.useRealTimers();
+
+    expect(settledEarly).toBe(false);
+    await expect(settlesWithin(request, 2_000)).rejects.toThrow(
+      "Docker API timed out (30000ms): GET /info"
+    );
+  });
+
+  test("lets a change that names no limit stay silent for the longest stop grace, and gives up ten minutes past it", async () => {
+    const { answered, socketPath } = await listenWithoutEnding();
+    jest.useFakeTimers();
+
+    const request = sendDockerSocketRequest(socketPath, "POST", "/containers/worker/restart");
+    const hasSettled = watchSettlement(request);
+    await answered;
+    jest.advanceTimersByTime(MAX_WORKER_SHUTDOWN_GRACE_PERIOD_SECONDS * 1000);
+    const settledDuringStopGrace = await hasSettled();
+    jest.advanceTimersByTime(10 * 60_000);
+    jest.useRealTimers();
+
+    expect(settledDuringStopGrace).toBe(false);
+    await expect(settlesWithin(request, 2_000)).rejects.toThrow(
+      "Docker API timed out (4200000ms): POST /containers/worker/restart"
+    );
+  });
+
+  test("keeps a limit its caller named in place of the default", async () => {
+    const { answered, socketPath } = await listenWithoutEnding();
+    jest.useFakeTimers();
+
+    const request = sendDockerSocketRequest(socketPath, "GET", "/system/df", null, 5 * 60_000);
+    const hasSettled = watchSettlement(request);
+    await answered;
+    jest.advanceTimersByTime(4 * 60_000);
+    const settledEarly = await hasSettled();
+    jest.advanceTimersByTime(60_000);
+    jest.useRealTimers();
+
+    expect(settledEarly).toBe(false);
+    await expect(settlesWithin(request, 2_000)).rejects.toThrow(
+      "Docker API timed out (300000ms): GET /system/df"
+    );
   });
 });

@@ -1,4 +1,5 @@
 import http from "node:http";
+import { MAX_WORKER_SHUTDOWN_GRACE_PERIOD_SECONDS } from "@repo/runtime/worker-shutdown";
 import {
   negotiateDockerApiVersion,
   type ParsedDockerStats,
@@ -403,9 +404,23 @@ function buildTarArchive(files: readonly DockerContainerFile[]): Buffer {
 
 const DOCKER_SOCKET_PATH = "/var/run/docker.sock";
 
+// The idle limits of a call whose caller names none, so that no call to Docker can wait forever.
+// A response the engine never finishes, or one whose end the runtime never reports, otherwise holds
+// its caller for good, and a heartbeat held that way restarts the agent.
+//
+// A read is answered promptly or not at all. Anything else can be Docker waiting out a container's
+// stop grace before it answers a stop or a restart, and a worker may be given the longest one, so
+// the limit is that grace and ten minutes for the work around it.
+const DEFAULT_READ_IDLE_TIMEOUT_MS = 30_000;
+const DEFAULT_WRITE_IDLE_TIMEOUT_MS = (MAX_WORKER_SHUTDOWN_GRACE_PERIOD_SECONDS + 600) * 1000;
+const VOLUME_DISK_USAGE_TIMEOUT_MS = 5 * 60_000;
+
 /**
  * One request to a Docker Engine socket. The socket path is a parameter so the limits can be tested
  * against a real stream; the agent always talks to DOCKER_SOCKET_PATH.
+ *
+ * `timeoutMs` is how long the response may deliver nothing. Left out, a read gets thirty seconds
+ * and any other request the longest stop grace a container can have, plus ten minutes.
  */
 export function sendDockerSocketRequest(
   socketPath: string,
@@ -423,7 +438,9 @@ export function sendDockerSocketRequest(
     // good, holding whatever awaited it.
     let idle: ReturnType<typeof setTimeout> | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
     const clearLimits = () => {
+      settled = true;
       clearTimeout(idle);
       clearTimeout(deadline);
     };
@@ -493,14 +510,18 @@ export function sendDockerSocketRequest(
       req.destroy(error);
     };
 
+    const idleLimitMs =
+      timeoutMs ||
+      (method === "GET" ? DEFAULT_READ_IDLE_TIMEOUT_MS : DEFAULT_WRITE_IDLE_TIMEOUT_MS);
     const restartIdleLimit = () => {
-      if (!timeoutMs) {
+      // A chunk that arrives after the request settled must not start a limit nothing clears.
+      if (settled) {
         return;
       }
       clearTimeout(idle);
       idle = setTimeout(() => {
-        abandon(new Error(`Docker API timed out (${timeoutMs}ms): ${method} ${path}`));
-      }, timeoutMs);
+        abandon(new Error(`Docker API timed out (${idleLimitMs}ms): ${method} ${path}`));
+      }, idleLimitMs);
     };
     restartIdleLimit();
 
@@ -746,7 +767,11 @@ export class DockerApiClient {
   }
 
   async listManagedVolumeDiskUsage(): Promise<DockerVolumeDiskUsage[]> {
-    return parseManagedVolumeDiskUsage(await this.request("GET", "/system/df?type=volume"));
+    // Docker walks every volume directory before it answers, so this read is given far longer
+    // than the default.
+    return parseManagedVolumeDiskUsage(
+      await this.request("GET", "/system/df?type=volume", null, VOLUME_DISK_USAGE_TIMEOUT_MS)
+    );
   }
 
   async removeVolume(name: string, force = false): Promise<void> {

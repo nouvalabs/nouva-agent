@@ -10,7 +10,7 @@
     },
     "agent": {
       "name": "nouva-agent",
-      "version": "0.4.49",
+      "version": "0.4.50",
       "dependencies": {
         "@repo/runtime": "workspace:*",
         "postgres": "^3.4.7",
