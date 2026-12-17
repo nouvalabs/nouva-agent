@@ -90,7 +90,10 @@ import {
   toDockerResourceSettings,
 } from "./docker-resource-limits.js";
 import { ensureHostKernelSettings, HOST_INOTIFY_MAX_USER_WATCHES } from "./host-tuning.js";
-import { separatePgBackrestCredentials } from "./pgbackrest-credentials.js";
+import {
+  omitPgBackrestCredentials,
+  separatePgBackrestCredentials,
+} from "./pgbackrest-credentials.js";
 import { collectPostgresObservabilitySamples } from "./postgres-observability.js";
 import { attachPrivateAddress, readPrivateHostname } from "./private-address.js";
 import {
@@ -507,13 +510,8 @@ function buildArchiveDestinationEnv(
     `${ARCHIVE_RCLONE_ENV_PREFIX}_FORCE_PATH_STYLE=${destination.pathStyle ? "true" : "false"}`,
     `${ARCHIVE_RCLONE_ENV_PREFIX}_INSECURE_SKIP_VERIFY=${destination.verifyTls ? "false" : "true"}`,
     `${ARCHIVE_RCLONE_ENV_PREFIX}_NO_CHECK_BUCKET=true`,
-    `BACKUP_ACCESS_KEY_ID=${destination.accessKeyId}`,
-    `BACKUP_SECRET_ACCESS_KEY=${destination.secretAccessKey}`,
-    `BACKUP_ENDPOINT=${destination.endpoint}`,
-    `BACKUP_REGION=${destination.region}`,
     `BACKUP_BUCKET=${destination.bucket}`,
     `BACKUP_OBJECT_KEY=${objectKey}`,
-    `BACKUP_FORCE_PATH_STYLE=${destination.pathStyle ? "true" : "false"}`,
   ];
 }
 
@@ -5804,7 +5802,7 @@ async function handleCreateArchiveBackup(
 async function handleDeleteArchiveBackup(
   docker: DockerApiClient,
   config: Pick<AgentRuntimeConfig, "privateRegistry">,
-  payload: DeleteVolumeBackupPayload
+  payload: Extract<DeleteVolumeBackupPayload, { engine: "snapshot" }>
 ) {
   const remoteExpression = buildArchiveRemoteExpression();
   const agentTaskImage = await resolveAgentTaskImage(docker);
@@ -6552,12 +6550,14 @@ export async function handleImportExternalBackup(
       ({ logs: restoreLogs } = await runTaskContainer(docker, config, {
         name: `nouva-import-restore-${shortId}`,
         image: spec.image,
-        env: [
+        // This container replays the customer's archive with no network: it cannot reach the backup
+        // repository, so it gets neither the repository's keys nor its passphrase.
+        env: omitPgBackrestCredentials([
           ...Object.entries(spec.envVars).map(([key, value]) => `${key}=${value}`),
           "NOUVA_STAGED_RESTORE=1",
           `NOUVA_DATA_PATH=${spec.dataPath}`,
           `NOUVA_IMPORT_ARTIFACT=${EXTERNAL_BACKUP_IMPORT_ARTIFACT_PATH}`,
-        ],
+        ]),
         entrypoint: ["sh", "-c"],
         cmd: [
           payload.variant === "postgres"

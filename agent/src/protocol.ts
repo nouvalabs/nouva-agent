@@ -829,11 +829,21 @@ export interface CreateVolumeBackupPayload extends QueuedVolumeBackupPayloadBase
   artifactFormat: VolumeBackupArtifactFormat;
 }
 
-export interface DeleteVolumeBackupPayload extends QueuedVolumeBackupPayloadBase {
+interface DeleteVolumeBackupPayloadBase extends QueuedVolumeBackupPayloadBase {
   backupId: string;
-  engine: "pgbackrest" | "snapshot";
-  destination: PlatformBackupDestination;
 }
+
+/**
+ * Only an archive delete carries the key pair, because only it removes an object from the agent. A
+ * pgBackRest backup leaves the repository through expiry, so its delete is acknowledged without
+ * reaching the repository and gets no credentials.
+ */
+export type DeleteVolumeBackupPayload =
+  | (DeleteVolumeBackupPayloadBase & { engine: "pgbackrest" })
+  | (DeleteVolumeBackupPayloadBase & {
+      engine: "snapshot";
+      destination: PlatformBackupDestination;
+    });
 
 export interface RestoreVolumeBackupPayload {
   [key: string]: unknown;

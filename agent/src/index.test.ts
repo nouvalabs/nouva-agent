@@ -7655,6 +7655,92 @@ describe("external backup import", () => {
     expect(cleanupSpec?.cmd?.[2]).toContain('rclone deletefile "$remote" || true');
   });
 
+  describe("where an import puts the platform backup credential (#387)", () => {
+    const repositorySecrets = {
+      PGBACKREST_REPO1_S3_KEY: "repository-key",
+      PGBACKREST_REPO1_S3_KEY_SECRET: "repository-key-secret",
+      PGBACKREST_REPO1_CIPHER_PASS: "repository-passphrase",
+    };
+
+    /** The lease a control plane from before #387 hydrates, repository credentials included. */
+    async function importWithRepositoryCredentials() {
+      const docker = createDockerMock();
+      docker.containerLogs
+        .mockResolvedValueOnce(
+          fetchLogs({
+            sha256: POSTGRES_SHA256,
+            sizeBytes: 1024,
+            headerBase64: POSTGRES_HEADER_BASE64,
+          })
+        )
+        .mockResolvedValueOnce("NOUVA_IMPORT_RESTORED:1\nNOUVA_IMPORT_RELATIONS:42");
+
+      await handleImportExternalBackup(
+        docker as never,
+        {} as never,
+        createImportPayload({
+          envVars: {
+            POSTGRES_USER: "app",
+            POSTGRES_PASSWORD: "pw",
+            POSTGRES_DB: "app",
+            PGBACKREST_STANZA: "vol-volume_source",
+            PGBACKREST_REPO1_S3_BUCKET: "nouva-backups",
+            ...repositorySecrets,
+          },
+        }) as never
+      );
+
+      const tasks = docker.createContainer.mock.calls.map((call) => call[0]);
+      return {
+        fetch: tasks.find((task) => task?.name?.startsWith("nouva-import-fetch-")),
+        restore: tasks.find((task) => task?.name?.startsWith("nouva-import-restore-")),
+      };
+    }
+
+    test("gives the container that replays the archive no repository credentials", async () => {
+      const { restore } = await importWithRepositoryCredentials();
+
+      expect(restore?.hostConfig?.NetworkMode).toBe("none");
+      // The image still reads the stanza and where the repository is to write its configuration.
+      expect(restore?.env).toEqual([
+        "POSTGRES_USER=app",
+        "POSTGRES_PASSWORD=pw",
+        "POSTGRES_DB=app",
+        "PGBACKREST_STANZA=vol-volume_source",
+        "PGBACKREST_REPO1_S3_BUCKET=nouva-backups",
+        "NOUVA_STAGED_RESTORE=1",
+        "NOUVA_DATA_PATH=/var/lib/postgresql/pgdata",
+        "NOUVA_IMPORT_ARTIFACT=/nouva-import/artifact.bin",
+      ]);
+      expect(restore?.files).toEqual([]);
+      for (const secret of Object.values(repositorySecrets)) {
+        expect(JSON.stringify(restore)).not.toContain(secret);
+      }
+    });
+
+    test("gives the archive task the key pair once, as its rclone remote", async () => {
+      const { fetch } = await importWithRepositoryCredentials();
+
+      expect(fetch?.env).toEqual([
+        "RCLONE_CONFIG_NOUVAARCHIVE_TYPE=s3",
+        "RCLONE_CONFIG_NOUVAARCHIVE_PROVIDER=Other",
+        "RCLONE_CONFIG_NOUVAARCHIVE_ENV_AUTH=false",
+        "RCLONE_CONFIG_NOUVAARCHIVE_ACCESS_KEY_ID=key",
+        "RCLONE_CONFIG_NOUVAARCHIVE_SECRET_ACCESS_KEY=secret",
+        "RCLONE_CONFIG_NOUVAARCHIVE_ENDPOINT=https://s3.example.com",
+        "RCLONE_CONFIG_NOUVAARCHIVE_REGION=eu-west-1",
+        "RCLONE_CONFIG_NOUVAARCHIVE_FORCE_PATH_STYLE=true",
+        "RCLONE_CONFIG_NOUVAARCHIVE_INSECURE_SKIP_VERIFY=false",
+        "RCLONE_CONFIG_NOUVAARCHIVE_NO_CHECK_BUCKET=true",
+        "BACKUP_BUCKET=nouva-backups",
+        "BACKUP_OBJECT_KEY=imports/v1/projects/project_1/services/service_1/import_abcdef123456.artifact",
+      ]);
+      // The script itself names nothing in its environment but the object to fetch.
+      const variablesRead = new Set(fetch?.cmd?.[2]?.match(/\bBACKUP_[A-Z_]+/g));
+      expect([...variablesRead].sort()).toEqual(["BACKUP_BUCKET", "BACKUP_OBJECT_KEY"]);
+    });
+  });
+
   describe("reporting the receipt of an import into a Nouva-managed database (#514)", () => {
     const projectId = "k2xw8r4m0q7t1v9c3n6b5d8f";
     const serviceId = "p4d7fa1i6g2s8t0n5j3c9e7b";
@@ -7679,7 +7765,8 @@ describe("external backup import", () => {
     /**
      * The payload the agent leases: the queued contract, hydrated at lease time the way
      * `buildDatabaseProvisionExecutorConfig` and `buildPlatformPgBackrestEnv` hydrate it, down to
-     * the platform backup destination's own pgBackRest settings.
+     * the platform backup destination's own pgBackRest settings. An import gets those settings
+     * without the repository's key pair or passphrase.
      */
     function leaseImport(variant: "postgres" | "redis") {
       const queued = buildQueuedImportExternalBackupPayload({
@@ -7740,8 +7827,6 @@ describe("external backup import", () => {
           PGBACKREST_REPO1_S3_BUCKET: destination.bucket,
           PGBACKREST_REPO1_S3_ENDPOINT: destination.endpoint,
           PGBACKREST_REPO1_S3_REGION: destination.region,
-          PGBACKREST_REPO1_S3_KEY: destination.accessKeyId,
-          PGBACKREST_REPO1_S3_KEY_SECRET: destination.secretAccessKey,
           PGBACKREST_REPO1_S3_URI_STYLE: "path",
           PGBACKREST_REPO1_STORAGE_VERIFY_TLS: "y",
           PGBACKREST_REPO1_RETENTION_FULL_TYPE: "count",

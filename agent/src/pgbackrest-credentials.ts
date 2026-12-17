@@ -19,6 +19,19 @@ export const PGBACKREST_CREDENTIALS_INCLUDE_PATH = "/etc/nouva/pgbackrest";
 // 999, and both archive_command and every backup task run pgBackRest as that account.
 const POSTGRES_ACCOUNT_ID = 999;
 
+function isRepositoryCredential(entry: string): boolean {
+  const separator = entry.indexOf("=");
+  return separator > 0 && REPOSITORY_SECRET_OPTIONS.has(entry.slice(0, separator));
+}
+
+/**
+ * Drops the platform repository credentials from a container environment, for a container that
+ * runs the PostgreSQL image without ever reaching the repository.
+ */
+export function omitPgBackrestCredentials(env: readonly string[]): string[] {
+  return env.filter((entry) => !isRepositoryCredential(entry));
+}
+
 /**
  * Moves the platform repository credentials out of a container environment and into a pgBackRest
  * include file written into that container.

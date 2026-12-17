@@ -1,6 +1,6 @@
 {
   "name": "nouva-agent",
-  "version": "0.4.51",
+  "version": "0.4.53",
   "type": "module",
   "private": true,
   "scripts": {

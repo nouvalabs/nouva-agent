@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  omitPgBackrestCredentials,
   PGBACKREST_CREDENTIALS_INCLUDE_PATH,
   separatePgBackrestCredentials,
 } from "./pgbackrest-credentials.js";
@@ -83,5 +84,28 @@ describe("separatePgBackrestCredentials", () => {
     }
 
     expect(message).toBe("PGBACKREST_REPO1_S3_KEY_SECRET cannot contain a line break");
+  });
+});
+
+describe("omitPgBackrestCredentials", () => {
+  test("drops the repository credentials and keeps every other setting", () => {
+    const env = omitPgBackrestCredentials([
+      "POSTGRES_USER=nouva_user",
+      "PGBACKREST_STANZA=vol-vol_1",
+      `PGBACKREST_REPO1_S3_KEY=${ACCESS_KEY}`,
+      "PGBACKREST_REPO1_S3_BUCKET=nouva-backups",
+      `PGBACKREST_REPO1_S3_KEY_SECRET=${SECRET_KEY}`,
+      `PGBACKREST_REPO1_CIPHER_PASS=${CIPHER_PASS}`,
+      "PGBACKREST_REPO1_CIPHER_TYPE=aes-256-cbc",
+    ]);
+
+    expect(env).toEqual([
+      "POSTGRES_USER=nouva_user",
+      "PGBACKREST_STANZA=vol-vol_1",
+      "PGBACKREST_REPO1_S3_BUCKET=nouva-backups",
+      "PGBACKREST_REPO1_CIPHER_TYPE=aes-256-cbc",
+    ]);
+    // What is dropped is exactly what a task that does reach the repository gets as a file.
+    expect(separatePgBackrestCredentials(env).files).toEqual([]);
   });
 });
