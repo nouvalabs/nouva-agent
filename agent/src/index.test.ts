@@ -1215,6 +1215,224 @@ describe("agent work mutation errors", () => {
     });
   });
 
+  describe("a customer value that repeats what the platform wrote into a result (#461, #462)", () => {
+    const secret = "sentinel-private-value";
+    const conflict = "Agent work result conflicts with protected environment material";
+    const containerName = "nouva-app-5a1f0c3e-c7e2b9a4";
+    const imageUrl = "registry.example/acme/site:1";
+    // Ids as Docker generates them, which happen to contain the short values below.
+    const containerId = "9d4be2c07a1f3e58b6d2cafe4f7e1b3d8c5a6e2f0b9d7c4a1003f5b8d2c6a9e0";
+    const currentImageId =
+      "sha256:b7f2d9e4a1c6083f5e2b9d7abc1f6e3b8d0a5c2f9e7b4d1a6c3f0e8b5d2a9c7e";
+    const previousImageId =
+      "sha256:4c1e7a9d0b3f6e2c8a5d1b7f9e0cafe6d2b8f4e1c7a0d9b3e6f2c5a8d1b4e7f0";
+    const hexVariables = { BATCH_SIZE: "100", TAG: "abc", THEME: "cafe", SECRET_KEY: secret };
+
+    /** What a finished app deployment reports, as `deployAppImage` builds it. */
+    function appResult(overrides: { containerId?: string; status?: string } = {}) {
+      const id = overrides.containerId ?? containerId;
+      return {
+        imageUrl,
+        internalHost: containerName,
+        internalPort: 8080,
+        runtimeMetadata: {
+          containerId: id,
+          containerName,
+          image: imageUrl,
+          imageStoreMode: "docker-local",
+          currentImage: { reference: imageUrl, imageId: currentImageId, deploymentId: "dep_2" },
+          previousImage: { reference: imageUrl, imageId: previousImageId, deploymentId: "dep_1" },
+          internalPort: 8080,
+          networkName: "nouva-project-f8d5ee0ecbba",
+        },
+        runtimeInstance: {
+          kind: "app",
+          status: overrides.status ?? "running",
+          name: containerName,
+          image: imageUrl,
+          containerId: id,
+          containerName,
+          networkName: "nouva-project-f8d5ee0ecbba",
+          internalHost: containerName,
+          internalPort: 8080,
+        },
+      };
+    }
+
+    test("reports a deployment whose container and image ids contain a customer value", () => {
+      // Regression for #461: `THEME=cafe` was redacted inside whichever random id held those four
+      // characters, so the same deployment was reported or refused depending on the ids Docker
+      // generated.
+      const result = appResult();
+
+      expect(sanitizeAgentWorkResult(result, hexVariables)).toEqual(result);
+      // The flat job fields the control plane also reads, and a cleanup proof's container.
+      const flat = {
+        containerId,
+        cleanupProof: {
+          version: 1,
+          kind: "delete_service",
+          container: { identifier: containerId, absent: true },
+        },
+      };
+      expect(sanitizeAgentWorkResult(flat, hexVariables)).toEqual(flat);
+
+      // Text around an id is searched as before, and redacted in place.
+      expect(
+        sanitizeAgentWorkResult(
+          { ...result, statusMessage: `Started ${containerId} for theme cafe` },
+          hexVariables
+        )?.statusMessage
+      ).toBe(
+        `Started ${containerId.replace("cafe", "[REDACTED]").replace("100", "[REDACTED]")} for theme [REDACTED]`
+      );
+    });
+
+    test.each([
+      ["a name", `nouva-cafe-${"0".repeat(40)}`],
+      ["a shortened id", containerId.slice(0, 24)],
+      ["an id with text after it", `${containerId}-cafe`],
+      ["an image digest", `sha256:${containerId}`],
+    ])("still refuses a container id field that holds %s with a customer value in it", (_shape, value) => {
+      expect(() =>
+        sanitizeAgentWorkResult(appResult({ containerId: value }), hexVariables)
+      ).toThrow(conflict);
+      expect(() => sanitizeAgentWorkResult({ containerId: value }, hexVariables)).toThrow(conflict);
+    });
+
+    test("still refuses an image id field that is not an image digest", () => {
+      const result = appResult();
+
+      // The last is the digest without its algorithm, which still holds `abc`.
+      for (const imageId of ["sha256:cafe", "cafe", currentImageId.slice("sha256:".length)]) {
+        expect(() =>
+          sanitizeAgentWorkResult(
+            {
+              ...result,
+              runtimeMetadata: {
+                ...result.runtimeMetadata,
+                currentImage: { ...result.runtimeMetadata.currentImage, imageId },
+              },
+            },
+            hexVariables
+          )
+        ).toThrow(conflict);
+      }
+    });
+
+    // A value this long inside an id is no coincidence; see `keepAgentResultDockerIds`.
+    const paddedSecret = "5f3a9c0e7b2d4a18c6e0";
+    const idShapedSecret = "3b7e1f9a5c2d8e4f6a0b9c7d1e3f5a2b4c6d8e0f1a3b5c7d9e2f4a6b8c0d1e3f";
+
+    test.each([
+      [
+        "a secret padded to the length of an id",
+        { DB_PASSWORD: paddedSecret },
+        `${"0".repeat(44)}${paddedSecret}`,
+      ],
+      ["a secret that is shaped like an id", { API_KEY: idShapedSecret }, idShapedSecret],
+    ])("refuses an id field that holds %s", (_case, environmentVariables, value) => {
+      const result = appResult();
+
+      expect(() =>
+        sanitizeAgentWorkResult(appResult({ containerId: value }), environmentVariables)
+      ).toThrow(conflict);
+      expect(() => sanitizeAgentWorkResult({ containerId: value }, environmentVariables)).toThrow(
+        conflict
+      );
+      for (const image of ["currentImage", "previousImage"] as const) {
+        expect(() =>
+          sanitizeAgentWorkResult(
+            {
+              ...result,
+              runtimeMetadata: {
+                ...result.runtimeMetadata,
+                [image]: { ...result.runtimeMetadata[image], imageId: `sha256:${value}` },
+              },
+            },
+            environmentVariables
+          )
+        ).toThrow(conflict);
+      }
+    });
+
+    test("reports an id that holds seven characters of a customer value, and not eight", () => {
+      const result = appResult();
+
+      expect(
+        sanitizeAgentWorkResult(result, {
+          BUILD: containerId.slice(30, 37),
+          REVISION: previousImageId.slice(20, 27),
+        })
+      ).toEqual(result);
+      // One character more and chance no longer explains the match.
+      expect(() => sanitizeAgentWorkResult(result, { BUILD: containerId.slice(30, 38) })).toThrow(
+        conflict
+      );
+      expect(() =>
+        sanitizeAgentWorkResult(result, { REVISION: previousImageId.slice(20, 28) })
+      ).toThrow(conflict);
+    });
+
+    test("searches an id that is repeated outside the field it was read from", () => {
+      const result = appResult();
+      const searched = containerId.replace("cafe", "[REDACTED]").replace("100", "[REDACTED]");
+
+      // A status message is redacted in place, as any other text in it is.
+      expect(
+        sanitizeAgentWorkResult({ ...result, statusMessage: containerId }, hexVariables)
+      ).toEqual({ ...result, statusMessage: searched });
+      // A field the control plane acts on is refused.
+      expect(() =>
+        sanitizeAgentWorkResult({ ...result, containerName: containerId }, hexVariables)
+      ).toThrow(conflict);
+      expect(() =>
+        sanitizeAgentWorkResult(
+          {
+            ...result,
+            runtimeMetadata: { ...result.runtimeMetadata, containerName: containerId },
+          },
+          hexVariables
+        )
+      ).toThrow(conflict);
+    });
+
+    test("reports a deployment whose status a customer value repeats", () => {
+      // Regression for #462: `STATE=running` refused every deployment of the service.
+      const result = { ...appResult(), status: "running" };
+
+      expect(sanitizeAgentWorkResult(result, { STATE: "running", SECRET_KEY: secret })).toEqual(
+        result
+      );
+      const removed = { runtimeInstance: { kind: "app", status: "removed", containerId } };
+      expect(sanitizeAgentWorkResult(removed, { LAST_ACTION: "removed" })).toEqual(removed);
+    });
+
+    test("still refuses a status that is not one of the platform's words", () => {
+      const customerVariables = { STATE: "running", SECRET_KEY: secret };
+
+      expect(() =>
+        sanitizeAgentWorkResult(appResult({ status: "running-late" }), customerVariables)
+      ).toThrow(conflict);
+      expect(() =>
+        sanitizeAgentWorkResult({ status: `running ${secret}` }, customerVariables)
+      ).toThrow(conflict);
+      // The word is still searched for wherever it is not a status.
+      expect(() =>
+        sanitizeAgentWorkResult(
+          { runtimeInstance: { kind: "app", status: "running", containerName: "nouva-running-1" } },
+          customerVariables
+        )
+      ).toThrow(conflict);
+      expect(
+        sanitizeAgentWorkResult(
+          { status: "running", statusMessage: "Container is running" },
+          customerVariables
+        )
+      ).toEqual({ status: "running", statusMessage: "Container is [REDACTED]" });
+    });
+  });
+
   test("drops an ambiguous failure result instead of leaking or corrupting identifiers", () => {
     const secret = "sentinel-private-value";
 

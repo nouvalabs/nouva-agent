@@ -14,10 +14,13 @@ import {
   verifyExternalBackupArtifact,
 } from "@repo/runtime/external-backup-import";
 import {
+  collectAgentCleanupProofVocabularyFields,
   collectAgentRolloutVocabularyFields,
   collectAgentRuntimeInstanceVocabularyFields,
   collectAgentWorkAssignedNames,
   collectAgentWorkPayloadOperationalValues,
+  isAgentResultStatus,
+  keepAgentResultDockerIds,
   maskAgentResultDescriptiveFields,
 } from "@repo/runtime/logging";
 import { parseDomainPathRoutes } from "@repo/runtime/path-routes";
@@ -158,6 +161,7 @@ import {
 import {
   createBuildLogRedactor,
   type EnvironmentVariableMap,
+  protocolRedactionOptions,
   redactSensitiveText,
   sanitizeSensitiveProtocolValue,
   sanitizeSensitiveValue,
@@ -1995,9 +1999,15 @@ function agentProtocolValueHasRedactionConflict(
   }
 }
 
-function keepRuntimeInstanceKind(instance: unknown, sanitized: unknown): unknown {
+function keepRuntimeInstanceVocabulary(instance: unknown, sanitized: unknown): unknown {
   return typeof sanitized === "object" && sanitized !== null && !Array.isArray(sanitized)
     ? { ...sanitized, ...collectAgentRuntimeInstanceVocabularyFields(toObject(instance)) }
+    : sanitized;
+}
+
+function keepCleanupProofVocabulary(proof: unknown, sanitized: unknown): unknown {
+  return typeof sanitized === "object" && sanitized !== null && !Array.isArray(sanitized)
+    ? { ...sanitized, ...collectAgentCleanupProofVocabularyFields(toObject(proof)) }
     : sanitized;
 }
 
@@ -2011,8 +2021,9 @@ function keepImportProofVocabulary(proof: unknown, sanitized: unknown): unknown 
  * Sanitizes one protocol field. A rollout's strategy, outcome and phase, and its worker shutdown
  * fields, keep their closed vocabularies rather than being redacted, the same way the control plane
  * reads them, so a customer variable equal to "committed", "SIGTERM" or "previous" cannot turn a
- * finished rollout into a leak. A runtime instance keeps its kind the same way, so "app" or
- * "worker" cannot either, and an import receipt keeps its format, variant, validation method and
+ * finished rollout into a leak. A runtime instance and a scheduled job keep their kind and status
+ * the same way, so "app", "worker" or "running" cannot either, as do a cleanup proof's kind and the
+ * result's own status, and an import receipt keeps its format, variant, validation method and
  * engine versions, so a backup retention of "2" cannot refuse an import from PostgreSQL 16.2.
  */
 function sanitizeAgentProtocolValue(
@@ -2028,14 +2039,22 @@ function sanitizeAgentProtocolValue(
     operationalValues,
     assignedNames
   );
-  if (key === "runtimeInstance") {
-    return keepRuntimeInstanceKind(value, sanitized);
+  if (key === "status") {
+    return isAgentResultStatus(value) ? value : sanitized;
+  }
+  if (key === "runtimeInstance" || key === "job") {
+    return keepRuntimeInstanceVocabulary(value, sanitized);
+  }
+  if (key === "cleanupProof") {
+    return keepCleanupProofVocabulary(value, sanitized);
   }
   if (key === "importProof") {
     return keepImportProofVocabulary(value, sanitized);
   }
   if (key === "runtimeInstances" && Array.isArray(value) && Array.isArray(sanitized)) {
-    return sanitized.map((instance, index) => keepRuntimeInstanceKind(value[index], instance));
+    return sanitized.map((instance, index) =>
+      keepRuntimeInstanceVocabulary(value[index], instance)
+    );
   }
   if (
     key !== "rollout" ||
@@ -2086,14 +2105,25 @@ export function sanitizeAgentWorkResult(
   }
 
   const safeResult = sanitizedResult as Record<string, unknown>;
+  const protocolOptions = protocolRedactionOptions(
+    environmentVariables,
+    operationalValues,
+    assignedNames
+  );
   for (const key of AGENT_WORK_RESULT_PROTOCOL_KEYS) {
     if (Object.hasOwn(result, key)) {
-      const sanitizedProtocolValue = sanitizeAgentProtocolValue(
+      // An id Docker generated is kept in its own field; see the shared definition.
+      const sanitizedProtocolValue = keepAgentResultDockerIds(
         key,
         result[key],
-        environmentVariables,
-        operationalValues,
-        assignedNames
+        sanitizeAgentProtocolValue(
+          key,
+          result[key],
+          environmentVariables,
+          operationalValues,
+          assignedNames
+        ),
+        protocolOptions
       );
       if (agentProtocolValueHasRedactionConflict(key, result[key], sanitizedProtocolValue)) {
         throw new AgentWorkResultRedactionConflictError();

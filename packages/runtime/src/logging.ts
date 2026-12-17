@@ -664,16 +664,224 @@ const AGENT_RUNTIME_INSTANCE_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The `kind` of a runtime instance an agent result reports, when it is one of the platform's own
- * kinds, kept for the rollout vocabulary's reason: `FLASK_APP=app` and `ROLE=worker` are not
- * leaking through the instance's kind, and treating them as if they were refused every deployment
- * of such a service (#451). Any other value is not returned, so it is still redacted.
+ * The statuses an agent result reports: `running` and `removed` for a runtime instance, and a
+ * scheduled job's own (`WorkerJobReceipt["status"]` in the agent). `stopped` is here because the
+ * control plane reads it, though no current agent writes it.
+ */
+const AGENT_RESULT_STATUSES: ReadonlySet<string> = new Set([
+  "cancelled",
+  "created",
+  "failed",
+  "missing",
+  "removed",
+  "running",
+  "stopped",
+  "succeeded",
+]);
+
+/**
+ * Whether a status an agent result reports is one of the platform's own words. Both ends of the
+ * agent protocol keep such a status as it is, for the rollout vocabulary's reason: `STATE=running`
+ * is not leaking through the status of a container that is running, and treating it as if it were
+ * refused every deployment of the service (#462). Any other value is still redacted.
+ */
+export function isAgentResultStatus(value: unknown): value is string {
+  return typeof value === "string" && AGENT_RESULT_STATUSES.has(value);
+}
+
+/**
+ * The `kind` and `status` of a runtime instance an agent result reports, each when it is one of the
+ * platform's own words, kept for the rollout vocabulary's reason: `FLASK_APP=app` and `ROLE=worker`
+ * are not leaking through the instance's kind, and treating them as if they were refused every
+ * deployment of such a service (#451). Any other value is not returned, so it is still redacted.
+ *
+ * A scheduled job's `job` is a runtime instance too and is read the same way: its `worker_job` kind
+ * turned into `[REDACTED]_job` under `ROLE=worker`, which refused every run of the schedule (#490).
  */
 export function collectAgentRuntimeInstanceVocabularyFields(
   instance: Readonly<Record<string, unknown>>
 ): Record<string, string> {
+  const fields: Record<string, string> = {};
   const kind = Object.hasOwn(instance, "kind") ? instance.kind : undefined;
-  return typeof kind === "string" && AGENT_RUNTIME_INSTANCE_KINDS.has(kind) ? { kind } : {};
+  if (typeof kind === "string" && AGENT_RUNTIME_INSTANCE_KINDS.has(kind)) {
+    fields.kind = kind;
+  }
+  const status = Object.hasOwn(instance, "status") ? instance.status : undefined;
+  if (isAgentResultStatus(status)) {
+    fields.status = status;
+  }
+  return fields;
+}
+
+/** The kinds of cleanup an agent result's `cleanupProof` proves (`AgentCleanupProof`). */
+const AGENT_CLEANUP_PROOF_KINDS: ReadonlySet<string> = new Set([
+  "cleanup_worker_job",
+  "delete_project",
+  "delete_service",
+  "delete_volume",
+  "delete_worker",
+  "wipe_volume",
+]);
+
+/**
+ * The `kind` of a cleanup proof, when it is one of the platform's own kinds, kept like a runtime
+ * instance's. Under `ROLE=worker` the proof that a scheduled job's container was removed read
+ * `cleanup_[REDACTED]_job` and was refused, as the job's own `worker_job` kind was (#490). Any
+ * other value is not returned, so it is still redacted.
+ */
+export function collectAgentCleanupProofVocabularyFields(
+  proof: Readonly<Record<string, unknown>>
+): Record<string, string> {
+  const kind = Object.hasOwn(proof, "kind") ? proof.kind : undefined;
+  return typeof kind === "string" && AGENT_CLEANUP_PROOF_KINDS.has(kind) ? { kind } : {};
+}
+
+/** A container id as Docker's API reports one: all 64 hexadecimal characters, never shortened. */
+const DOCKER_CONTAINER_ID_PATTERN = /^[0-9a-f]{64}$/;
+
+/** An image id as Docker's API reports one: the digest of the image's configuration. */
+const DOCKER_IMAGE_ID_PATTERN = /^sha256:[0-9a-f]{64}$/;
+
+/** Stands in a field's path for every entry of a list. */
+const EACH_ENTRY = "*";
+
+type AgentResultDockerIdField = { path: readonly string[]; shape: RegExp };
+
+/**
+ * The fields of an agent result the platform fills with an id Docker generated, under the protocol
+ * field that holds them. An id is looked for nowhere else.
+ */
+const AGENT_RESULT_DOCKER_ID_FIELDS: Readonly<Record<string, readonly AgentResultDockerIdField[]>> =
+  {
+    containerId: [{ path: [], shape: DOCKER_CONTAINER_ID_PATTERN }],
+    runtimeMetadata: [
+      { path: ["containerId"], shape: DOCKER_CONTAINER_ID_PATTERN },
+      { path: ["replicas", EACH_ENTRY, "containerId"], shape: DOCKER_CONTAINER_ID_PATTERN },
+      { path: ["currentImage", "imageId"], shape: DOCKER_IMAGE_ID_PATTERN },
+      { path: ["previousImage", "imageId"], shape: DOCKER_IMAGE_ID_PATTERN },
+    ],
+    runtimeInstance: [{ path: ["containerId"], shape: DOCKER_CONTAINER_ID_PATTERN }],
+    runtimeInstances: [{ path: [EACH_ENTRY, "containerId"], shape: DOCKER_CONTAINER_ID_PATTERN }],
+    job: [{ path: ["containerId"], shape: DOCKER_CONTAINER_ID_PATTERN }],
+    cleanupProof: [
+      { path: ["container", "identifier"], shape: DOCKER_CONTAINER_ID_PATTERN },
+      { path: ["previousContainer", "identifier"], shape: DOCKER_CONTAINER_ID_PATTERN },
+      { path: ["containers", EACH_ENTRY, "identifier"], shape: DOCKER_CONTAINER_ID_PATTERN },
+    ],
+  };
+
+/**
+ * The shortest protected value that an id-shaped string is refused for holding.
+ *
+ * An id is kept because a short customer value inside it is a coincidence. A given value of k
+ * hexadecimal characters stands somewhere in a random 64-character id with a probability of about
+ * (65 - k) / 16^k: 1.5% at three characters, which is what failed deployments in #461, 3.5e-6 at
+ * six and 1.3e-8 at eight. From eight characters on chance no longer explains the match, and what
+ * does is a value written into the field: a secret that is itself 64 hexadecimal characters, or a
+ * shorter one padded to that length. Whoever reports the result fills the field, and the control
+ * plane does not trust the agent, so such a string gets no exemption.
+ */
+const MIN_DOCKER_ID_PROTECTED_VALUE_LENGTH = 8;
+
+/**
+ * Finds a protected value of `MIN_DOCKER_ID_PROTECTED_VALUE_LENGTH` characters or more in a string
+ * the way the redactor does: the same values, the same exclusions and the same matcher, only
+ * without the shorter values. It can therefore never disagree with the redactor about what holding
+ * a value means.
+ */
+function createLongProtectedValueSearch(options: LogRedactionOptions): (text: string) => boolean {
+  const { boundary, substring } = partitionRedactionTokens(
+    resolveSecretValues(options).filter(
+      (value) => value.length >= MIN_DOCKER_ID_PROTECTED_VALUE_LENGTH
+    ),
+    resolvePlatformGeneratedValues(options)
+  );
+  const matcher = createLiteralSecretMatcher(substring);
+  return (text) => redactLiteralSecretsWithMatcher(text, matcher, boundary) !== text;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) && !Array.isArray(value);
+}
+
+function keepDockerIdAt(
+  value: unknown,
+  sanitized: unknown,
+  path: readonly string[],
+  isKeptId: (id: string) => boolean
+): unknown {
+  const [segment, ...rest] = path;
+  if (segment === undefined) {
+    return typeof value === "string" && typeof sanitized === "string" && isKeptId(value)
+      ? value
+      : sanitized;
+  }
+  if (segment === EACH_ENTRY) {
+    return Array.isArray(value) && Array.isArray(sanitized)
+      ? sanitized.map((entry, index) => keepDockerIdAt(value[index], entry, rest, isKeptId))
+      : sanitized;
+  }
+  if (
+    !isPlainRecord(value) ||
+    !isPlainRecord(sanitized) ||
+    !Object.hasOwn(value, segment) ||
+    !Object.hasOwn(sanitized, segment)
+  ) {
+    return sanitized;
+  }
+  return {
+    ...sanitized,
+    [segment]: keepDockerIdAt(value[segment], sanitized[segment], rest, isKeptId),
+  };
+}
+
+/**
+ * Gives a sanitized protocol field of an agent result back the ids Docker generated for what it
+ * reports: the containers of its runtime metadata, replicas, runtime instances, scheduled job and
+ * cleanup proof, and the images it retains. `value` is the field as reported, `sanitized` is the
+ * copy `options` redacted, and both ends of the agent protocol call this on every field.
+ *
+ * No customer chose any part of an id, so a short customer value inside one is a coincidence:
+ * `THEME=cafe` or `BATCH_SIZE=100` refused the result of a healthy deployment whenever a random id
+ * happened to hold those characters, and the retry that drew other ids hid the cause (#461).
+ *
+ * An id cannot be derived from the payload as an assigned name can, so it is recognized by where it
+ * stands and what it looks like, and the exemption is as narrow as that allows:
+ *
+ * - Only the fields above are read, and an id is kept only in the field it was read from. The same
+ *   string anywhere else, such as a status message, is searched like any other text.
+ * - Only a value that is exactly an id as Docker's API reports it is kept. A name, a shortened id
+ *   or an id with text around it is searched.
+ * - An id-shaped value that holds a protected value of `MIN_DOCKER_ID_PROTECTED_VALUE_LENGTH`
+ *   characters or more is searched too, so it is redacted and refused as it always was.
+ *
+ * What remains is a protected value shorter than that, made only of the characters an id is made
+ * of, and written into an id field inside an id-shaped string. That is not told apart from a
+ * coincidence.
+ */
+export function keepAgentResultDockerIds(
+  key: string,
+  value: unknown,
+  sanitized: unknown,
+  options: LogRedactionOptions
+): unknown {
+  const fields = Object.hasOwn(AGENT_RESULT_DOCKER_ID_FIELDS, key)
+    ? AGENT_RESULT_DOCKER_ID_FIELDS[key]
+    : undefined;
+  if (fields === undefined) {
+    return sanitized;
+  }
+  const holdsLongProtectedValue = createLongProtectedValueSearch(options);
+  return fields.reduce(
+    (kept, field) =>
+      keepDockerIdAt(
+        value,
+        kept,
+        field.path,
+        (id) => field.shape.test(id) && !holdsLongProtectedValue(id)
+      ),
+    sanitized
+  );
 }
 
 /** Top-level agent result fields that only describe what a build detected. */

@@ -909,6 +909,74 @@ describe("worker results the agent reports", () => {
     ]);
     expect(scale.reported).toEqual(scale.result);
   });
+
+  test("reports a worker whose replica and image ids contain a customer value", async () => {
+    // Regression for #461: `THEME=cafe` was redacted inside whichever random id held those four
+    // characters, so a worker was reported or refused depending on the ids Docker generated.
+    const serviceId = "8e3b1f6a-2c4d-4a7e-9f05-b1d3c6e8a027";
+    const deploymentId = "4d7a2e9c-6b1f-4e38-a5c0-3f8d1b6e9a24";
+    const envVars = { THEME: "cafe", BATCH_SIZE: "100", STATE: "running" };
+    const containerIds = [
+      "a3c5e7f9b1d2046e8a0c2e4f6b8d1a3c5e7f9b0d2e4a6c8f1b3d5e7a9cafe4b2",
+      "c1e3a5f7d9b0284c6e8a1f3b5d7c9e0a2f4b6d8e1c3a5f7b9d0e2c4a6f8b100e",
+    ];
+    const { containers, docker } = createRuntimeDocker();
+    docker.inspectImage.mockImplementation(async () => ({
+      Id: "sha256:5e8b2d4f7a1c3e6b9d0f2a5c8e1b4d7f0a3c6e9b2d5f8a1cafeb0d3f6a9c2e5b",
+      Config: { Entrypoint: ["node"], Cmd: ["dist/main.js"] },
+    }));
+    docker.ensureContainer.mockImplementation(async (spec: DockerContainerSpec) => {
+      const id = containerIds[containers.size] ?? spec.name;
+      containers.set(spec.name, {
+        Id: id,
+        Name: spec.name,
+        Config: { Image: spec.image, Labels: spec.labels },
+        State: { Running: true, Status: "running", Health: { Status: "healthy" }, ExitCode: 0 },
+      });
+      return id;
+    });
+    const payload: WorkerDeployOnlyPayload = {
+      ...workerPayload,
+      serviceId,
+      deploymentId,
+      serviceName: "emails",
+      envVars,
+      imageUrl: `nouva-app:${deploymentId}`,
+      healthCheckCommand: "true",
+      replicaCount: 2,
+    };
+
+    const result = await deployWorkerRuntime(docker as never, environment, payload);
+    const report = (reported: Record<string, unknown>) =>
+      sanitizeAgentWorkResult(
+        reported,
+        envVars,
+        collectAgentWorkPayloadOperationalValues(payload),
+        collectAgentWorkAssignedNames(payload)
+      );
+
+    const runtimeMetadata = result.runtimeMetadata as {
+      containerId: string;
+      currentImage: { imageId: string };
+      replicas: Array<Record<string, unknown>>;
+    };
+    expect(runtimeMetadata.containerId).toBe(containerIds[0] as string);
+    expect(runtimeMetadata.replicas.map((replica) => replica.containerId)).toEqual(containerIds);
+    expect(runtimeMetadata.currentImage.imageId).toContain("cafe");
+    expect(result.runtimeInstances.map((instance) => instance.containerId)).toEqual(containerIds);
+    expect(report(result)).toEqual(result);
+
+    // A replica id that is not an id Docker generated is searched, and refused, as before.
+    expect(() =>
+      report({
+        ...result,
+        runtimeMetadata: {
+          ...runtimeMetadata,
+          replicas: [{ ...runtimeMetadata.replicas[0], containerId: "replica-cafe-0" }],
+        },
+      })
+    ).toThrow("Agent work result conflicts with protected environment material");
+  });
 });
 
 describe("worker rollout ordering and graceful retirement", () => {
@@ -2815,6 +2883,100 @@ describe("scheduled worker job receipts", () => {
         absent: true,
       },
     });
+  });
+
+  test("reports a scheduled job whose customer values are words of its kind and status", async () => {
+    // Regression for #490: `ROLE=worker` was redacted inside the job's `worker_job` kind, so every
+    // run of the schedule was refused. `MODE=running` and `LAST_RUN=succeeded` are the statuses a
+    // job reports (#462), and `THEME=cafe` is inside the container id Docker gave it (#461).
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), "nouva-worker-job-"));
+    tempDirs.push(dataDir);
+    const serviceId = "8e3b1f6a-2c4d-4a7e-9f05-b1d3c6e8a027";
+    const deploymentId = "4d7a2e9c-6b1f-4e38-a5c0-3f8d1b6e9a24";
+    const scheduleRunId = "f3b8d2c6-a9e0-4f7e-b1d3-c5a6e2f0b9d7";
+    const containerId = "9d4be2c07a1f3e58b6d2cafe4f7e1b3d8c5a6e2f0b9d7c4a1e3f5b8d2c6a9e0f";
+    const containerName = buildWorkerJobContainerName(serviceId, scheduleRunId);
+    const envVars = { ROLE: "worker", MODE: "running", LAST_RUN: "succeeded", THEME: "cafe" };
+    const { containers, docker } = createRuntimeDocker();
+    docker.createContainer.mockImplementation(async (spec: DockerContainerSpec) => {
+      containers.set(spec.name, {
+        Id: containerId,
+        Name: spec.name,
+        Config: { Image: spec.image, Labels: spec.labels },
+        State: { Running: false, Status: "created", ExitCode: 0 },
+      });
+      return containerId;
+    });
+    const payload: WorkerJobPayload = {
+      projectId: "proj_1",
+      environmentId: "env_1",
+      serviceId,
+      deploymentId,
+      scheduleId: "schedule_1",
+      scheduleRunId,
+      occurrenceKey: "2026-07-27T12:03:00.000Z",
+      jobName: "hourly-sync",
+      imageUrl: `nouva-app:${deploymentId}`,
+      envVars,
+      command: "node dist/sync.js",
+      timeoutSeconds: 1800,
+      volume: null,
+      resourceLimits,
+    };
+    const jobEnvironment = { ...environment, dataDir };
+    // What the agent ships of a result: only its protocol fields are checked and compared here.
+    const report = (result: Record<string, unknown>) =>
+      sanitizeAgentWorkResult(
+        result,
+        envVars,
+        collectAgentWorkPayloadOperationalValues(payload),
+        collectAgentWorkAssignedNames(payload)
+      );
+
+    const started = await startWorkerJob(docker as never, jobEnvironment, payload);
+    expect(started.job).toMatchObject({
+      kind: "worker_job",
+      status: "running",
+      containerId,
+      containerName,
+    });
+    expect(report(started)).toMatchObject({
+      job: started.job,
+      runtimeInstances: started.runtimeInstances,
+    });
+
+    const container = containers.get(containerName);
+    if (!container) {
+      throw new Error("Expected test worker job container");
+    }
+    container.State = { Running: false, Status: "exited", ExitCode: 0 };
+    const finished = await inspectWorkerJob(docker as never, jobEnvironment, { scheduleRunId });
+    expect(finished.job).toMatchObject({ kind: "worker_job", status: "succeeded", exitCode: 0 });
+    expect(report(finished)).toMatchObject({ job: finished.job });
+
+    const cleaned = await cleanupWorkerJob(docker as never, jobEnvironment, {
+      serviceId,
+      scheduleRunId,
+    });
+    expect(cleaned.cleanupProof).toEqual({
+      version: 1,
+      kind: "cleanup_worker_job",
+      container: { identifier: containerId, absent: true },
+    });
+    expect(report(cleaned)).toMatchObject({ cleanupProof: cleaned.cleanupProof });
+
+    // A kind or a status the platform does not have is searched, and refused, as before.
+    for (const job of [
+      { ...(started.job as object), kind: "worker_task" },
+      { ...(started.job as object), status: "running-late" },
+    ]) {
+      expect(() => report({ job })).toThrow(
+        "Agent work result conflicts with protected environment material"
+      );
+    }
+    expect(() =>
+      report({ cleanupProof: { ...(cleaned.cleanupProof as object), kind: "cleanup_worker_task" } })
+    ).toThrow("Agent work result conflicts with protected environment material");
   });
 });
 

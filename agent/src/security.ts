@@ -2,6 +2,7 @@ import {
   collectConfiguredSecretValues,
   collectEnvironmentMapValues,
   createLogTextRedactor,
+  type LogRedactionOptions,
   redactLogText,
   sanitizeLogValue,
 } from "@repo/runtime/logging";
@@ -87,7 +88,19 @@ export function sanitizeSensitiveProtocolValue(
   operationalValues: readonly string[] = [],
   assignedNames: readonly string[] = []
 ): unknown {
-  return sanitizeLogValue(value, {
+  return sanitizeLogValue(
+    value,
+    protocolRedactionOptions(environmentVariables, operationalValues, assignedNames)
+  );
+}
+
+/** What `sanitizeSensitiveProtocolValue` protects, for a check that has to agree with it. */
+export function protocolRedactionOptions(
+  environmentVariables: EnvironmentVariableMap,
+  operationalValues: readonly string[] = [],
+  assignedNames: readonly string[] = []
+): LogRedactionOptions {
+  return {
     assignedNames,
     operationalValues,
     preserveObjectKeys: true,
@@ -95,5 +108,5 @@ export function sanitizeSensitiveProtocolValue(
       ...collectConfiguredSecretValues(),
       ...collectEnvironmentMapValues(environmentVariables),
     ],
-  });
+  };
 }
